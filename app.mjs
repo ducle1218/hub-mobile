@@ -1,6 +1,7 @@
 // Personal Hub mobile PWA. All data is decrypted in memory only; IndexedDB holds the encrypted cache,
 // the pairing config (repo + token) and a few non-sensitive flags. Nothing is ever sent anywhere but GitHub, as ciphertext.
 import { encryptVault, decryptVault, VaultError } from './crypto.mjs';
+import { createMusic } from './music.mjs';
 import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, upsert, remove, live, uuid } from './sync.mjs';
 
 const $ = s => document.querySelector(s);
@@ -14,6 +15,7 @@ const ICON = {
   overview: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>',
   finance: '<svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 8-9"/><path d="M15 5h5v5"/><path d="M3 21h18"/></svg>',
   career: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/><path d="M3 13h18"/></svg>',
+  music: '<svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>',
   sync: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14 4l2-2"/><path d="M20 20v-5h-5"/></svg>'
 };
 
@@ -317,14 +319,15 @@ function tabSync() {
     <section class="card"><h2>Status &amp; conflict log</h2><ul class="log">${m.log.map(e => `<li class="${e.ok ? '' : 'bad'}"><time>${esc(new Date(e.at).toLocaleString())}</time>${esc(e.message)}</li>`).join('') || '<li>No syncs yet.</li>'}</ul></section>
     <section class="card"><h2>Danger zone</h2><div class="pad form"><p class="muted">Changed the vault passphrase on your PC? Forget this phone and pair again.</p><button class="btn danger" data-act="forget">Forget this phone</button></div></section>`;
 }
-const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, sync: tabSync };
+const music = createMusic({ getCfg: () => S.cfg, esc, toast, rerender: () => { if (S.P && S.pass && S.tab === 'music' && !sheet.open) render(); } });
+const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, music: () => music.view(), sync: tabSync };
 
 function render() {
   if (!S.P || !S.pass) return gate();
   const active = document.activeElement?.id, caret = document.activeElement?.selectionStart;
-  app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>${{ overview: 'Home', finance: 'Spending', career: 'Career', sync: 'Sync' }[S.tab]}</h1><span class="sp"></span>${pill()}</header>
+  app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[S.tab]}</h1><span class="sp"></span>${pill()}</header>
     <main>${TABS[S.tab]()}</main>
-    <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${{ overview: 'Home', finance: 'Spending', career: 'Career', sync: 'Sync' }[t]}</span></button>`).join('')}</nav></div>`;
+    <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[t]}</span></button>`).join('')}</nav></div>`;
   wireChart();
   if (active === 'careerSearch') { const el = $('#careerSearch'); el.focus(); el.setSelectionRange(caret, caret); }
 }
@@ -425,6 +428,7 @@ async function scanQr() {
 
 // ───────────── actions ─────────────
 const ACTIONS = {
+  ...music.actions,
   scan: () => scanQr(),
   range: b => { S.range = b.dataset.range; render(); },
   tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
@@ -433,9 +437,9 @@ const ACTIONS = {
   addTx: () => addTxSheet(), editTx: b => addTxSheet(S.P.finance.transactions.find(t => t.id === b.dataset.id)),
   addApp: () => appSheet(), editApp: b => appSheet(S.P.career.applications.find(a => a.id === b.dataset.id)),
   pickStatus: b => { const f = b.closest('form'); f.status.value = b.dataset.status; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); },
-  lock: () => { S.pass = null; S.P = null; S.error = ''; render(); },
+  lock: () => { music.stop(); S.pass = null; S.P = null; S.error = ''; render(); },
   clearToken: async () => { if (!confirm('Remove the GitHub token from this phone? You will need to pair again to sync.')) return; S.cfg.token = ''; await kv.set('cfg', S.cfg); logLine(true, 'Token cleared from this phone'); render(); persist(); },
-  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
+  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); music.stop(); S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
 };
 document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b && ACTIONS[b.dataset.act] && (!sheet.contains(b) || b.dataset.act === 'pickStatus')) ACTIONS[b.dataset.act](b); });
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
