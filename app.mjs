@@ -1,0 +1,335 @@
+// Personal Hub mobile PWA. All data is decrypted in memory only; IndexedDB holds the encrypted cache,
+// the pairing config (repo + token) and a few non-sensitive flags. Nothing is ever sent anywhere but GitHub, as ciphertext.
+import { encryptVault, decryptVault, VaultError } from './crypto.mjs';
+import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, upsert, remove, live, uuid } from './sync.mjs';
+
+const $ = s => document.querySelector(s);
+const app = $('#app'), sheet = $('#sheet');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const USD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const money = cents => USD.format((cents || 0) / 100);
+const STATUSES = ['queued', 'applied', 'oa', 'interview', 'offer', 'rejected', 'withdrawn'];
+const LABEL = { queued: 'Queued', applied: 'Applied', oa: 'OA', interview: 'Interview', offer: 'Offer', rejected: 'Rejected', withdrawn: 'Withdrawn' };
+const ICON = {
+  overview: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>',
+  finance: '<svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 8-9"/><path d="M15 5h5v5"/><path d="M3 21h18"/></svg>',
+  career: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/><path d="M3 13h18"/></svg>',
+  sync: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14 4l2-2"/><path d="M20 20v-5h-5"/></svg>'
+};
+
+// ───────────── IndexedDB key/value ─────────────
+const dbp = new Promise((resolve, reject) => {
+  if (!('indexedDB' in window)) return reject(new Error('IndexedDB is unavailable (private browsing?)'));
+  const r = indexedDB.open('hub-mobile', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('kv');
+  r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error);
+});
+const kvTx = (mode, fn) => dbp.then(db => new Promise((resolve, reject) => {
+  const t = db.transaction('kv', mode), req = fn(t.objectStore('kv'));
+  t.oncomplete = () => resolve(req.result); t.onerror = () => reject(t.error); t.onabort = () => reject(t.error);
+}));
+const kv = { get: k => kvTx('readonly', s => s.get(k)), set: (k, v) => kvTx('readwrite', s => s.put(v, k)), del: k => kvTx('readwrite', s => s.delete(k)), clear: () => kvTx('readwrite', s => s.clear()) };
+
+// ───────────── state ─────────────
+const S = { cfg: null, pass: null, P: null, tab: 'overview', filter: 'all', q: '', syncing: false, version: 0, error: '', pairing: null,
+  meta: { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null } };
+
+function ensureShape(P) {
+  P ??= emptyPayload(S.cfg?.deviceId);
+  for (const [section, kinds] of Object.entries(SECTIONS)) { P[section] ??= {}; for (const k of kinds) P[section][k] ??= []; }
+  return P;
+}
+const toast = message => { const el = $('#toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), 2600); };
+const pad = n => String(n).padStart(2, '0');
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const ago = iso => { if (!iso) return 'never'; const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000); return s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`; };
+const parseCents = text => { const n = Number(String(text).replace(/[$,\s]/g, '')); return Number.isFinite(n) && n > 0 && n < 1e9 ? Math.round(n * 100) : null; };
+
+// ───────────── derived finance numbers ─────────────
+function finance() {
+  const { accounts: a, transactions: t, budgets: b, loans: l } = S.P.finance;
+  const accounts = live(a), txs = live(t), month = todayStr().slice(0, 7), sums = new Map();
+  for (const x of txs) sums.set(x.accountId, (sums.get(x.accountId) || 0) + x.amountCents);
+  const balance = acc => (acc.baseCents || 0) + (sums.get(acc.id) || 0);
+  const open = accounts.filter(x => !x.archived);
+  const netWorth = open.reduce((s, x) => s + balance(x), 0);
+  const loanDebt = Math.round(live(l).reduce((s, x) => s + (Number(x.balance) || 0), 0) * 100);
+  const debt = open.filter(x => x.type === 'credit').reduce((s, x) => s + Math.max(0, -balance(x)), 0) + loanDebt;
+  const inMonth = txs.filter(x => String(x.date).startsWith(month));
+  const spend = -inMonth.filter(x => x.amountCents < 0).reduce((s, x) => s + x.amountCents, 0);
+  const income = inMonth.filter(x => x.amountCents > 0).reduce((s, x) => s + x.amountCents, 0);
+  const rate = income > 0 ? (income - spend) / income : null;
+  const names = new Map(accounts.map(x => [x.id, x.name]));
+  const recent = [...txs].sort((x, y) => (y.date > x.date ? 1 : y.date < x.date ? -1 : String(y.createdAt).localeCompare(String(x.createdAt))));
+  const spentBy = new Map();
+  for (const x of inMonth) if (x.amountCents < 0) spentBy.set(String(x.category || '').toLowerCase(), (spentBy.get(String(x.category || '').toLowerCase()) || 0) - x.amountCents);
+  const budgets = live(b).filter(x => x.month === month).map(x => ({ ...x, spent: spentBy.get(String(x.category).toLowerCase()) || 0 }));
+  const categories = [...new Set([...live(S.P.finance.rules).map(r => r.category), ...txs.map(x => x.category)].filter(Boolean))].sort();
+  return { accounts, open, balance, netWorth, debt, spend, income, rate, names, recent, budgets, categories, month };
+}
+const pct = r => (r == null ? '—' : `${(r * 100).toFixed(0)}%`);
+
+// ───────────── persistence ─────────────
+let persistLoop = null, again = false;
+function persist() {
+  again = true;
+  persistLoop ??= (async () => {
+    try {
+      while (again) {
+        again = false;
+        if (!S.pass || !S.P) break;
+        await kv.set('cache', await encryptVault(S.P, S.pass, { deviceId: S.cfg.deviceId }));
+        await kv.set('meta', S.meta);
+      }
+    } catch (error) { toast(`Could not save on this phone: ${error.message}`); }
+    finally { persistLoop = null; }
+  })();
+  return persistLoop;
+}
+const logLine = (ok, message) => { S.meta.log = [{ at: new Date().toISOString(), ok, message }, ...S.meta.log].slice(0, 50); };
+let syncTimer = 0;
+function commit() {
+  S.version++; S.meta.dirty = true; render(); persist();
+  clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), 2500);
+}
+
+// ───────────── sync ─────────────
+async function sync({ manual = false } = {}) {
+  if (S.syncing || !S.cfg || !S.pass || !S.P) return;
+  if (!S.cfg.token) { if (manual) toast('No token on this phone. Pair again.'); return; }
+  if (!navigator.onLine) { if (manual) toast('Offline. Your edits are saved and will sync later.'); render(); return; }
+  S.syncing = true; render();
+  const startVersion = S.version;
+  try {
+    const client = createGitHubClient({ repo: S.cfg.repo, token: S.cfg.token });
+    const r = await syncVault({ local: structuredClone(S.P), passphrase: S.pass, client, deviceId: S.cfg.deviceId, allowCreate: false });
+    S.P = ensureShape(mergePayloads(S.P, r.payload, { deviceId: S.cfg.deviceId }).payload); // keep edits made while syncing
+    S.meta.dirty = S.version !== startVersion;
+    S.meta.lastSyncAt = new Date().toISOString(); S.meta.lastOk = true;
+    logLine(true, r.pushed ? `Synced: pulled ${r.pulled}, pushed ${r.pushedCount}` : r.pulled ? `Pulled ${r.pulled} change(s)` : 'Already up to date');
+    for (const c of r.conflicts.slice(0, 8)) logLine(true, `Conflict on ${c.kind} ${String(c.id).slice(0, 8)}: kept the newest edit (${c.winner})`);
+    for (const n of r.notes) logLine(true, n);
+    if (manual) toast('Synced');
+    if (S.meta.dirty) { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), 1500); }
+  } catch (error) {
+    S.meta.lastOk = false; logLine(false, error.message || 'Sync failed');
+    if (manual || error.code !== 'network') toast(error.message || 'Sync failed');
+  } finally { S.syncing = false; render(); persist(); }
+}
+window.addEventListener('online', () => sync());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
+setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 5 * 60_000);
+
+// ───────────── pairing / unlock ─────────────
+const b64urlToText = s => { const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)); return new TextDecoder().decode(Uint8Array.from(b, c => c.charCodeAt(0))); };
+function parsePairing(input) {
+  const text = String(input || '').trim(); if (!text) return null;
+  const fromLink = /#pair=([A-Za-z0-9_-]+)/.exec(text)?.[1];
+  const candidates = fromLink ? [fromLink] : [text, text.replace(/^pair=/, '')];
+  for (const c of candidates) {
+    for (const attempt of [() => JSON.parse(c), () => JSON.parse(b64urlToText(c))]) {
+      try { const o = attempt(); if (o && /^[\w.-]+\/[\w.-]+$/.test(o.repo || '') && typeof o.token === 'string' && o.token) return { repo: o.repo, token: o.token, mobileUrl: o.mobileUrl || '' }; } catch { /* try next */ }
+    }
+  }
+  return null;
+}
+
+async function connect(form) {
+  S.draft = form.code.value; const pairing = parsePairing(form.code.value) || S.pairing, pass = form.pass.value;
+  if (!pairing) return fail('That setup code is not valid. Copy it again from Personal Hub → Settings.');
+  if (pass.length < 8) return fail('Enter the vault passphrase (at least 8 characters).');
+  S.cfg = { ...pairing, deviceId: `ios-${uuid().slice(0, 8)}` }; S.pass = pass; S.P = ensureShape(null);
+  busy('Pulling your encrypted vault…');
+  try {
+    const r = await syncVault({ local: S.P, passphrase: pass, client: createGitHubClient({ repo: S.cfg.repo, token: S.cfg.token }), deviceId: S.cfg.deviceId, allowCreate: false });
+    S.P = ensureShape(r.payload);
+    S.meta = { lastSyncAt: new Date().toISOString(), lastOk: true, dirty: false, log: [], lastAccount: null }; logLine(true, 'Paired and pulled vault');
+    await kv.set('cfg', S.cfg); await persist(); S.pairing = null; S.draft = ''; render();
+  } catch (error) { S.cfg = null; S.pass = null; S.P = null; fail(error.message); }
+}
+async function unlock(form) {
+  const pass = form.pass.value; busy('Unlocking…');
+  try {
+    const cache = await kv.get('cache');
+    if (cache) S.P = ensureShape(await decryptVault(cache, pass));
+    else {
+      const r = await syncVault({ local: ensureShape(null), passphrase: pass, client: createGitHubClient({ repo: S.cfg.repo, token: S.cfg.token }), deviceId: S.cfg.deviceId, allowCreate: false });
+      S.P = ensureShape(r.payload);
+    }
+    S.pass = pass; render(); sync();
+  } catch (error) { S.P = null; fail(error instanceof VaultError ? 'Wrong passphrase.' : error.message); }
+}
+const busy = message => { S.error = ''; app.innerHTML = `<div class="gate"><p class="boot cy">${esc(message)}</p></div>`; };
+const fail = message => { S.error = message; render(); };
+
+// ───────────── rendering ─────────────
+function gate() {
+  const setup = !S.cfg;
+  app.innerHTML = `<div class="gate"><div class="mark">PH</div><h1>PERSONAL HUB</h1>
+    <p class="muted">${setup ? 'Pair this phone with your encrypted vault. Your data is decrypted only on this device.' : `Vault for <span class="mono cy">${esc(S.cfg.repo)}</span> is locked.`}</p>
+    <form class="form" id="gateForm" autocomplete="off">
+      ${setup ? `<label>Setup code or link<textarea name="code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste the code copied from Personal Hub → Settings → Phone Sync">${esc(S.draft || '')}</textarea></label>${S.pairing ? `<p class="up">✓ Setup found for <span class="mono">${esc(S.pairing.repo)}</span></p>` : ''}` : ''}
+      <label>Vault passphrase<input name="pass" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" ${S.pairing || !setup ? 'autofocus' : ''} required></label>
+      <p class="err" role="alert">${esc(S.error)}</p>
+      <button class="btn primary" type="submit">${setup ? 'Pair &amp; unlock' : 'Unlock'}</button>
+      ${setup ? '' : '<button class="btn" type="button" data-act="forget">Forget this phone</button>'}
+    </form></div>`;
+  const form = $('#gateForm');
+  form.addEventListener('submit', e => { e.preventDefault(); (setup ? connect : unlock)(form); });
+}
+
+function pill() {
+  if (S.syncing) return '<button class="sync-pill busy" data-act="sync">Syncing…</button>';
+  if (!navigator.onLine) return `<button class="sync-pill bad" data-act="sync">Offline${S.meta.dirty ? ' · pending' : ''}</button>`;
+  if (S.meta.lastOk === false) return '<button class="sync-pill bad" data-act="sync">Sync failed</button>';
+  if (S.meta.dirty) return '<button class="sync-pill bad" data-act="sync">Pending</button>';
+  return S.meta.lastSyncAt ? `<button class="sync-pill ok" data-act="sync">Synced ${esc(ago(S.meta.lastSyncAt))}</button>` : '<button class="sync-pill bad" data-act="sync">Not synced</button>';
+}
+function kpis(f) {
+  const rateClass = f.rate == null ? '' : f.rate >= 0 ? 'up' : 'down';
+  return `<div class="kpis">
+    <div class="kpi"><span>Net worth</span><b class="${f.netWorth < 0 ? 'down' : ''}">${money(f.netWorth)}</b><small>${f.open.length} accounts</small></div>
+    <div class="kpi"><span>Monthly spend</span><b>${money(f.spend)}</b><small>${esc(f.month)}</small></div>
+    <div class="kpi"><span>Total debt</span><b class="${f.debt ? 'down' : ''}">${money(f.debt)}</b><small>cards + loans</small></div>
+    <div class="kpi"><span>Savings rate</span><b class="${rateClass}">${pct(f.rate)}</b><small>${money(f.income)} in</small></div></div>`;
+}
+function txRows(list, f) {
+  return list.map(t => `<button class="row" data-act="editTx" data-id="${esc(t.id)}"><span class="t">${esc(t.merchant)}</span><span class="v ${t.amountCents < 0 ? 'down' : 'up'}">${t.amountCents < 0 ? '−' : '+'}${money(Math.abs(t.amountCents))}</span><span class="s">${esc(t.date)} · ${esc(t.category || 'Uncategorized')} · ${esc(f.names.get(t.accountId) || '?')}</span></button>`).join('') || '<div class="empty">No transactions yet.</div>';
+}
+function appCounts() { const c = Object.fromEntries(STATUSES.map(s => [s, 0])); for (const a of live(S.P.career.applications)) c[a.status] = (c[a.status] || 0) + 1; return c; }
+
+function tabOverview() {
+  const f = finance(), c = appCounts(), total = Object.values(c).reduce((a, b) => a + b, 0);
+  return `${kpis(f)}
+    <section class="card"><h2>Career pipeline <span>${total} total</span></h2><div class="pad pills wrap">${['applied', 'oa', 'interview', 'offer', 'rejected'].map(s => `<span class="pill" aria-pressed="false">${LABEL[s]}<b>${c[s]}</b></span>`).join('')}</div></section>
+    <section class="card"><h2>Recent transactions</h2>${txRows(f.recent.slice(0, 5), f)}</section>`;
+}
+function tabFinance() {
+  const f = finance();
+  return `${kpis(f)}
+    <section class="card"><h2>Accounts <span>${f.open.length}</span></h2>${f.open.map(a => `<div class="row"><span class="t">${esc(a.name)}</span><span class="v ${f.balance(a) < 0 ? 'down' : ''}">${money(f.balance(a))}</span><span class="s">${esc(a.institution || a.type)} · ${esc(a.type)}</span></div>`).join('') || '<div class="empty">No accounts. Add them in Personal Hub on your PC.</div>'}</section>
+    <section class="card"><h2>Budgets <span>${esc(f.month)}</span></h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="mono ${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('') || '<div class="empty">No budgets set for this month.</div>'}</section>
+    <section class="card"><h2>Recent transactions</h2>${txRows(f.recent.slice(0, 20), f)}</section>
+    <button class="fab" data-act="addTx">+ Add Transaction</button>`;
+}
+function careerList() {
+  const q = S.q.trim().toLowerCase();
+  const list = live(S.P.career.applications).filter(a => (S.filter === 'all' || a.status === S.filter) && (!q || [a.company, a.title, a.location, a.notes].some(x => String(x || '').toLowerCase().includes(q))))
+    .sort((x, y) => String(y.updatedAt).localeCompare(String(x.updatedAt)));
+  return list.map(a => `<button class="row" data-act="editApp" data-id="${esc(a.id)}"><span class="t">${esc(a.company)}</span><span class="badge ${esc(a.status)}">${esc(LABEL[a.status] || a.status)}</span><span class="s">${esc(a.title)}${a.location ? ` · ${esc(a.location)}` : ''}</span><span class="s">${esc(String(a.updatedAt).slice(0, 10))}</span></button>`).join('') || '<div class="empty">No matching applications.</div>';
+}
+function tabCareer() {
+  const c = appCounts(), all = Object.values(c).reduce((a, b) => a + b, 0);
+  return `<div class="pills" role="group" aria-label="Filter by status"><button class="pill" data-act="filter" data-status="all" aria-pressed="${S.filter === 'all'}">All<b>${all}</b></button>${STATUSES.map(s => `<button class="pill" data-act="filter" data-status="${s}" aria-pressed="${S.filter === s}">${LABEL[s]}<b>${c[s]}</b></button>`).join('')}</div>
+    <input id="careerSearch" type="search" placeholder="Search company, title, notes" value="${esc(S.q)}" autocomplete="off" autocapitalize="off">
+    <section class="card" id="careerList">${careerList()}</section>
+    <button class="fab" data-act="addApp">+ Add Application</button>`;
+}
+function tabSync() {
+  const m = S.meta;
+  return `<section class="card"><h2>Vault <span>${esc(S.cfg.repo)}</span></h2><div class="pad form">
+      <p class="mono">${S.syncing ? 'Syncing…' : m.lastSyncAt ? `Last synced ${esc(new Date(m.lastSyncAt).toLocaleString())}` : 'Not synced yet'}</p>
+      <p class="${m.dirty ? 'warn' : 'muted'}">${m.dirty ? 'Edits saved on this phone, waiting to sync.' : 'Everything is in sync.'}${navigator.onLine ? '' : ' You are offline.'}</p>
+      <div class="btns"><button class="btn primary" data-act="sync" data-manual="1" ${S.syncing ? 'disabled' : ''}>Sync now</button>
+      <div class="btns two"><button class="btn" data-act="lock">Lock vault</button><button class="btn danger" data-act="clearToken">Clear token</button></div></div>
+      <p class="muted">Device <span class="mono">${esc(S.cfg.deviceId)}</span>${S.cfg.token ? '' : ' · <span class="warn">no token saved</span>'}</p></div></section>
+    <section class="card"><h2>Status &amp; conflict log</h2><ul class="log">${m.log.map(e => `<li class="${e.ok ? '' : 'bad'}"><time>${esc(new Date(e.at).toLocaleString())}</time>${esc(e.message)}</li>`).join('') || '<li>No syncs yet.</li>'}</ul></section>
+    <section class="card"><h2>Danger zone</h2><div class="pad form"><p class="muted">Changed the vault passphrase on your PC? Forget this phone and pair again.</p><button class="btn danger" data-act="forget">Forget this phone</button></div></section>`;
+}
+const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, sync: tabSync };
+
+function render() {
+  if (!S.P || !S.pass) return gate();
+  const active = document.activeElement?.id, caret = document.activeElement?.selectionStart;
+  app.innerHTML = `<div class="shell"><header class="top"><div class="mark">PH</div><h1>PERSONAL HUB</h1><span class="sp"></span>${pill()}</header>
+    <main>${TABS[S.tab]()}</main>
+    <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${t[0].toUpperCase() + t.slice(1)}</span></button>`).join('')}</nav></div>`;
+  if (active === 'careerSearch') { const el = $('#careerSearch'); el.focus(); el.setSelectionRange(caret, caret); }
+}
+
+// ───────────── sheets ─────────────
+function openSheet(html, onSubmit) {
+  sheet.innerHTML = html; sheet.onsubmit = e => { e.preventDefault(); onSubmit(sheet.querySelector('form'), e.submitter); };
+  if (!sheet.open) sheet.showModal();
+}
+const closeSheet = () => { if (sheet.open) sheet.close(); };
+sheet.addEventListener('close', () => { sheet.innerHTML = ''; render(); });
+sheet.addEventListener('click', e => { if (e.target === sheet) closeSheet(); if (e.target.closest('[data-act="close"]')) closeSheet(); });
+
+function addTxSheet(existing) {
+  const f = finance(); if (!f.open.length) return toast('No accounts yet. Sync from your PC first.');
+  const t = existing, out = !t || t.amountCents < 0;
+  openSheet(`<form class="form"><h2>${t ? 'Transaction' : 'Add transaction'}</h2>
+    <div class="seg"><label><input type="radio" name="kind" value="out" ${out ? 'checked' : ''}><span>EXPENSE</span></label><label><input type="radio" name="kind" value="in" ${out ? '' : 'checked'}><span>INCOME</span></label></div>
+    <label>Amount<input name="amount" inputmode="decimal" placeholder="0.00" value="${t ? (Math.abs(t.amountCents) / 100).toFixed(2) : ''}" required autofocus></label>
+    <label>Merchant<input name="merchant" value="${esc(t?.merchant || '')}" autocomplete="off" placeholder="Optional"></label>
+    <label>Account<select name="account">${f.open.map(a => `<option value="${esc(a.id)}" ${(t?.accountId || S.meta.lastAccount) === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+    <label>Category<input name="category" list="cats" value="${esc(t?.category || '')}" autocomplete="off" placeholder="Auto"></label><datalist id="cats">${f.categories.map(c => `<option value="${esc(c)}">`).join('')}</datalist>
+    <label>Date<input name="date" type="date" value="${esc(t?.date || todayStr())}" required></label>
+    <div class="btns ${t ? 'two' : ''}"><button class="btn primary" type="submit" value="save">Save</button>${t ? '<button class="btn danger" type="submit" value="delete">Delete</button>' : ''}</div>
+    <button class="btn" type="button" data-act="close">Cancel</button></form>`, (form, submitter) => {
+    if (submitter?.value === 'delete') { remove(S.P, 'finance', 'transactions', t.id); closeSheet(); return commit(); }
+    const cents = parseCents(form.amount.value);
+    if (!cents) return toast('Enter an amount.');
+    let category = form.category.value.trim();
+    const merchant = form.merchant.value.trim() || category || (form.kind.value === 'in' ? 'Income' : 'Expense');
+    if (!category) { const m = merchant.toLowerCase(); category = live(S.P.finance.rules).sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100)).find(r => m.includes(String(r.pattern).toLowerCase()))?.category || null; }
+    S.meta.lastAccount = form.account.value;
+    upsert(S.P, 'finance', 'transactions', { id: t?.id || uuid(), accountId: form.account.value, date: form.date.value, amountCents: form.kind.value === 'in' ? cents : -cents, merchant, category, tags: t?.tags || [], notes: t?.notes ?? null, createdAt: t?.createdAt || new Date().toISOString() });
+    closeSheet(); commit();
+  });
+}
+function appSheet(existing) {
+  const a = existing;
+  openSheet(`<form class="form"><h2>${a ? esc(a.company) : 'Add application'}</h2>
+    ${a ? '' : '<label>Company<input name="company" required autofocus autocomplete="off"></label><label>Job title<input name="title" required autocomplete="off"></label><label>Location<input name="location" autocomplete="off"></label>'}
+    ${a ? `<p class="muted">${esc(a.title)}${a.location ? ` · ${esc(a.location)}` : ''}</p>` : ''}
+    <div class="status-grid" role="group" aria-label="Status">${STATUSES.map(s => `<button class="btn" type="button" data-act="pickStatus" data-status="${s}" aria-pressed="${(a?.status || 'applied') === s}">${LABEL[s]}</button>`).join('')}</div>
+    <input type="hidden" name="status" value="${esc(a?.status || 'applied')}">
+    <label>Notes<textarea name="notes">${esc(a?.notes || '')}</textarea></label>
+    <div class="btns ${a ? 'two' : ''}"><button class="btn primary" type="submit" value="save">Save</button>${a ? '<button class="btn danger" type="submit" value="delete">Delete</button>' : ''}</div>
+    <button class="btn" type="button" data-act="close">Cancel</button></form>`, (form, submitter) => {
+    const nowIso = new Date().toISOString();
+    if (submitter?.value === 'delete') { remove(S.P, 'career', 'applications', a.id); closeSheet(); return commit(); }
+    const status = form.status.value, notes = form.notes.value.trim() || null;
+    if (a) {
+      if (status === a.status && notes === (a.notes ?? null)) return closeSheet();
+      upsert(S.P, 'career', 'applications', { id: a.id, status, notes, appliedAt: a.appliedAt || (status !== 'queued' ? nowIso : null) });
+      if (status !== a.status) upsert(S.P, 'career', 'events', { id: uuid(), applicationId: a.id, type: 'status_change', summary: `Status: ${a.status} → ${status} (iPhone)`, sourceUrl: null, createdAt: nowIso });
+    } else {
+      const company = form.company.value.trim(), title = form.title.value.trim();
+      if (!company || !title) return toast('Company and title are required.');
+      const id = uuid();
+      upsert(S.P, 'career', 'applications', { id, company, title, requisitionId: null, jobUrl: null, location: form.location.value.trim() || null, payRange: null, status, notes, queuedAt: nowIso, appliedAt: status === 'queued' ? null : nowIso });
+    }
+    closeSheet(); commit();
+  });
+}
+
+// ───────────── actions ─────────────
+const ACTIONS = {
+  tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
+  filter: b => { S.filter = b.dataset.status; render(); },
+  sync: b => sync({ manual: true }),
+  addTx: () => addTxSheet(), editTx: b => addTxSheet(S.P.finance.transactions.find(t => t.id === b.dataset.id)),
+  addApp: () => appSheet(), editApp: b => appSheet(S.P.career.applications.find(a => a.id === b.dataset.id)),
+  pickStatus: b => { const f = b.closest('form'); f.status.value = b.dataset.status; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); },
+  lock: () => { S.pass = null; S.P = null; S.error = ''; render(); },
+  clearToken: async () => { if (!confirm('Remove the GitHub token from this phone? You will need to pair again to sync.')) return; S.cfg.token = ''; await kv.set('cfg', S.cfg); logLine(true, 'Token cleared from this phone'); render(); persist(); },
+  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
+};
+document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b && ACTIONS[b.dataset.act] && (!sheet.contains(b) || b.dataset.act === 'pickStatus')) ACTIONS[b.dataset.act](b); });
+document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
+
+// ───────────── boot ─────────────
+(async () => {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  const pairing = parsePairing(location.hash);
+  if (pairing) { S.pairing = pairing; history.replaceState(null, '', location.pathname + location.search); }
+  try {
+    S.cfg = (await kv.get('cfg')) || null;
+    S.meta = { ...S.meta, ...((await kv.get('meta')) || {}) };
+  } catch (error) { S.error = error.message; }
+  if (S.pairing && !S.cfg) S.cfg = null;
+  render();
+})();
