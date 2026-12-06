@@ -315,7 +315,7 @@ function tabSync() {
       <p class="${m.dirty ? 'warn' : 'muted'}">${m.dirty ? 'Edits saved on this phone, waiting to sync.' : 'Everything is in sync.'}${navigator.onLine ? '' : ' You are offline.'}</p>
       <div class="btns"><button class="btn primary" data-act="sync" data-manual="1" ${S.syncing ? 'disabled' : ''}>Sync now</button>
       <div class="btns two"><button class="btn" data-act="lock">Lock vault</button><button class="btn danger" data-act="clearToken">Clear token</button></div></div>
-      <p class="muted">Device <span class="mono">${esc(S.cfg.deviceId)}</span>${S.cfg.token ? '' : ' · <span class="warn">no token saved</span>'}</p></div></section>
+      <p class="muted">App version ${APP_VERSION} · Device <span class="mono">${esc(S.cfg.deviceId)}</span>${S.cfg.token ? '' : ' · <span class="warn">no token saved</span>'}</p></div></section>
     <section class="card"><h2>Status &amp; conflict log</h2><ul class="log">${m.log.map(e => `<li class="${e.ok ? '' : 'bad'}"><time>${esc(new Date(e.at).toLocaleString())}</time>${esc(e.message)}</li>`).join('') || '<li>No syncs yet.</li>'}</ul></section>
     <section class="card"><h2>Danger zone</h2><div class="pad form"><p class="muted">Changed the vault passphrase on your PC? Forget this phone and pair again.</p><button class="btn danger" data-act="forget">Forget this phone</button></div></section>`;
 }
@@ -323,12 +323,13 @@ const music = createMusic({ getCfg: () => S.cfg, esc, toast, rerender: () => { i
 const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, music: () => music.view(), sync: tabSync };
 
 function render() {
-  if (!S.P || !S.pass) return gate();
+  if (!S.P || !S.pass) { document.body.classList.remove('on-music'); return gate(); }
   const active = document.activeElement?.id, caret = document.activeElement?.selectionStart;
   app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[S.tab]}</h1><span class="sp"></span>${pill()}</header>
     <main>${TABS[S.tab]()}</main>
     <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[t]}</span></button>`).join('')}</nav></div>`;
   wireChart();
+  document.body.classList.toggle('on-music', S.tab === 'music');
   if (active === 'careerSearch') { const el = $('#careerSearch'); el.focus(); el.setSelectionRange(caret, caret); }
 }
 
@@ -444,9 +445,32 @@ const ACTIONS = {
 document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b && ACTIONS[b.dataset.act] && (!sheet.contains(b) || b.dataset.act === 'pickStatus')) ACTIONS[b.dataset.act](b); });
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
+// ───────────── app updates ─────────────
+export const APP_VERSION = '6';
+function offerUpdate() {
+  if (document.querySelector('.update')) return;
+  const bar = document.createElement('div');
+  bar.className = 'update';
+  bar.innerHTML = '<span>Update available</span><button type="button">Reload</button>';
+  bar.querySelector('button').addEventListener('click', async () => {
+    try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
+    location.reload();
+  });
+  document.body.append(bar);
+}
+async function checkForUpdate() {
+  try {
+    const response = await fetch(`version.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (response.ok && String((await response.json()).version) !== APP_VERSION) offerUpdate();
+  } catch { /* offline */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
+setInterval(checkForUpdate, 10 * 60_000);
+checkForUpdate();
+
 // ───────────── boot ─────────────
 (async () => {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
   const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || ['localhost', '127.0.0.1'].includes(location.hostname);
   if (!installed) {
     history.replaceState(null, '', location.pathname);
