@@ -172,7 +172,8 @@ function gate() {
   app.innerHTML = `<div class="gate"><img class="mark" src="icon.svg" alt=""><h1>PERSONAL HUB</h1>
     <p class="muted">${setup ? 'Pair this phone with your encrypted vault. Your data is decrypted only on this device.' : `Vault for <span class="mono cy">${esc(S.cfg.repo)}</span> is locked.`}</p>
     <form class="form" id="gateForm" autocomplete="off">
-      ${setup ? `<label>Setup code or link<textarea name="code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste the code copied from Personal Hub → Settings → Phone Sync">${esc(S.draft || '')}</textarea></label>${S.pairing ? `<p class="up">✓ Setup found for <span class="mono">${esc(S.pairing.repo)}</span></p>` : ''}` : ''}
+      ${setup ? '<button class="btn primary" type="button" data-act="scan">Scan QR code</button><p class="muted small">Open Personal Hub on your PC → Settings → Phone, then point the camera at the QR code.</p>' : ''}
+      ${setup ? `<details class="paste"><summary>Or paste a setup code</summary><label>Setup code or link<textarea name="code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste the code copied from Personal Hub → Settings → Phone Sync">${esc(S.draft || '')}</textarea></label></details>${S.pairing ? `<p class="up">✓ Setup found for <span class="mono">${esc(S.pairing.repo)}</span></p>` : ''}` : ''}
       <label>Vault passphrase<input name="pass" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" ${S.pairing || !setup ? 'autofocus' : ''} required></label>
       <p class="err" role="alert">${esc(S.error)}</p>
       <button class="btn primary" type="submit">${setup ? 'Pair &amp; unlock' : 'Unlock'}</button>
@@ -310,8 +311,44 @@ function appSheet(existing) {
   });
 }
 
+// ───────────── in-app QR scanner (jsQR, vendored in jsqr.js) ─────────────
+let scanStream = null;
+async function scanQr() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.jsQR) return fail('Scanning is not available here. Use "Or paste a setup code" instead.');
+  const overlay = document.createElement('div'); overlay.className = 'scanner';
+  overlay.innerHTML = '<video playsinline muted></video><div class="scan-frame"></div><p class="scan-hint">Point the camera at the QR code on your PC</p><button class="btn" type="button">Cancel</button>';
+  document.body.append(overlay);
+  const video = overlay.querySelector('video'), canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let stopped = false;
+  const close = () => { stopped = true; scanStream?.getTracks().forEach(t => t.stop()); scanStream = null; overlay.remove(); };
+  overlay.querySelector('button').addEventListener('click', close);
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+    video.srcObject = scanStream; await video.play();
+  } catch { close(); return fail('Camera access was blocked. Allow the camera for this app, or paste a setup code instead.'); }
+  const tick = () => {
+    if (stopped) return;
+    if (video.readyState >= 2 && video.videoWidth) {
+      const scale = Math.min(1, 800 / video.videoWidth);
+      canvas.width = Math.round(video.videoWidth * scale); canvas.height = Math.round(video.videoHeight * scale);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const hit = window.jsQR(image.data, image.width, image.height, { inversionAttempts: 'dontInvert' });
+      const pairing = hit?.data ? parsePairing(hit.data) : null;
+      if (pairing) {
+        close();
+        if (pairing.pass) return connectWith(pairing, pairing.pass);
+        S.pairing = pairing; S.error = ''; return render();
+      }
+    }
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+
 // ───────────── actions ─────────────
 const ACTIONS = {
+  scan: () => scanQr(),
   tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
   filter: b => { S.filter = b.dataset.status; render(); },
   sync: b => sync({ manual: true }),
@@ -328,6 +365,12 @@ document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { 
 // ───────────── boot ─────────────
 (async () => {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || ['localhost', '127.0.0.1'].includes(location.hostname);
+  if (!installed) {
+    history.replaceState(null, '', location.pathname);
+    app.innerHTML = '<div class="gate"><img class="mark" src="icon.svg" alt=""><p class="muted">Add this page to your Home Screen to use it.</p></div>';
+    return;
+  }
   const pairing = parsePairing(location.hash);
   if (pairing) { S.pairing = pairing; history.replaceState(null, '', location.pathname + location.search); }
   const scannedPass = S.pairing?.pass || '';

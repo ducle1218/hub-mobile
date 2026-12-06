@@ -114,3 +114,11 @@ label > input, label > select, label > textarea { text-transform: none; letter-s
 @media (min-width: 700px) { main { max-width: 640px; margin: 0 auto; width: 100%; } .tabbar { max-width: 640px; left: 50%; transform: translateX(-50%); } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 .pills.wrap { flex-wrap: wrap; overflow: visible; }
+
+/* in-app QR scanner + install-only page */
+.scanner { position: fixed; inset: 0; z-index: 50; background: #000; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 14px; padding: 24px 24px calc(28px + env(safe-area-inset-bottom)); }
+.scanner video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.scanner .scan-frame { position: absolute; top: 50%; left: 50%; width: 70vmin; height: 70vmin; transform: translate(-50%, -60%); border: 3px solid var(--cy); border-radius: 18px; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .45); }
+.scanner .scan-hint, .scanner .btn { position: relative; }
+.scanner .scan-hint { color: #fff; text-align: center; text-shadow: 0 1px 4px #000; margin: 0; }
+details.paste { margin: 8px 0; } details.paste summary { color: var(--muted, #8aa); cursor: pointer; }
