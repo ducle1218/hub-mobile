@@ -128,14 +128,18 @@ function parsePairing(input) {
   const candidates = fromLink ? [fromLink] : [text, text.replace(/^pair=/, '')];
   for (const c of candidates) {
     for (const attempt of [() => JSON.parse(c), () => JSON.parse(b64urlToText(c))]) {
-      try { const o = attempt(); if (o && /^[\w.-]+\/[\w.-]+$/.test(o.repo || '') && typeof o.token === 'string' && o.token) return { repo: o.repo, token: o.token, mobileUrl: o.mobileUrl || '' }; } catch { /* try next */ }
+      try { const o = attempt(); if (o && /^[\w.-]+\/[\w.-]+$/.test(o.repo || '') && typeof o.token === 'string' && o.token) return { repo: o.repo, token: o.token, mobileUrl: o.mobileUrl || '', pass: typeof o.pass === 'string' ? o.pass : '' }; } catch { /* try next */ }
     }
   }
   return null;
 }
 
 async function connect(form) {
-  S.draft = form.code.value; const pairing = parsePairing(form.code.value) || S.pairing, pass = form.pass.value;
+  S.draft = form.code.value; const pairing = parsePairing(form.code.value) || S.pairing, pass = form.pass.value || pairing?.pass || '';
+  return connectWith(pairing, pass);
+}
+async function connectWith(pairing, pass) {
+  if (pairing) { const { pass: _p, ...rest } = pairing; pairing = rest; }
   if (!pairing) return fail('That setup code is not valid. Copy it again from Personal Hub → Settings.');
   if (pass.length < 8) return fail('Enter the vault passphrase (at least 8 characters).');
   S.cfg = { ...pairing, deviceId: `ios-${uuid().slice(0, 8)}` }; S.pass = pass; S.P = ensureShape(null);
@@ -326,10 +330,13 @@ document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   const pairing = parsePairing(location.hash);
   if (pairing) { S.pairing = pairing; history.replaceState(null, '', location.pathname + location.search); }
+  const scannedPass = S.pairing?.pass || '';
   try {
     S.cfg = (await kv.get('cfg')) || null;
     S.meta = { ...S.meta, ...((await kv.get('meta')) || {}) };
   } catch (error) { S.error = error.message; }
   if (S.pairing && !S.cfg) S.cfg = null;
+  if (S.pairing) S.pairing = { ...S.pairing, pass: '' };
+  if (scannedPass && !S.cfg) { await connectWith(S.pairing, scannedPass); return; }
   render();
 })();
