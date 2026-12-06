@@ -190,32 +190,108 @@ function pill() {
   if (S.meta.dirty) return '<button class="sync-pill bad" data-act="sync">Pending</button>';
   return S.meta.lastSyncAt ? `<button class="sync-pill ok" data-act="sync">Synced ${esc(ago(S.meta.lastSyncAt))}</button>` : '<button class="sync-pill bad" data-act="sync">Not synced</button>';
 }
-function kpis(f) {
-  const rateClass = f.rate == null ? '' : f.rate >= 0 ? 'up' : 'down';
-  return `<div class="kpis">
-    <div class="kpi"><span>Net worth</span><b class="${f.netWorth < 0 ? 'down' : ''}">${money(f.netWorth)}</b><small>${f.open.length} accounts</small></div>
-    <div class="kpi"><span>Monthly spend</span><b>${money(f.spend)}</b><small>${esc(f.month)}</small></div>
-    <div class="kpi"><span>Total debt</span><b class="${f.debt ? 'down' : ''}">${money(f.debt)}</b><small>cards + loans</small></div>
-    <div class="kpi"><span>Savings rate</span><b class="${rateClass}">${pct(f.rate)}</b><small>${money(f.income)} in</small></div></div>`;
+// ───────────── finance views (brokerage-style) ─────────────
+const RANGES = { '1W': 7, '1M': 30, '3M': 91, '1Y': 365, All: 0 };
+const dayStr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const asDate = s => new Date(`${String(s).slice(0, 10)}T12:00:00`);
+const niceDay = s => asDate(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric', ...(String(s).slice(0, 4) === todayStr().slice(0, 4) ? {} : { year: 'numeric' }) });
+const signed = cents => `${cents < 0 ? '−' : '+'}${money(Math.abs(cents))}`;
+
+// Bank descriptors ("VISA DDA PUR AP 443106   NJTRANSIT MOBILE   973 ...") become readable names. Display only.
+export function prettyMerchant(raw) {
+  let text = String(raw || '').trim().replace(/^(visa dda (pur|ref)( ap)?|dda (purchase|pur)( ap)?|debit card (purchase|credit)|pos (purchase|debit)|ach (debit|credit|deposit))\s+(x?\d{4,}\s+)?/i, '');
+  text = text.split(/\s{2,}/)[0];
+  const words = text.split(' ');
+  while (words.length > 1 && /^(?=.*\d)[A-Z0-9#*-]{3,}$/i.test(words.at(-1))) words.pop();
+  text = words.join(' ').replace(/[\s*#-]+$/, '') || String(raw || 'Transaction');
+  return text === text.toUpperCase() ? text.toLowerCase().replace(/(^|[\s\-/&.])([a-z])/g, (m, a, b) => a + b.toUpperCase()).replace(/\b(Atm|Td|Nj|Pa|Usa)\b/g, w => w.toUpperCase()) : text;
 }
-function txRows(list, f) {
-  return list.map(t => `<button class="row" data-act="editTx" data-id="${esc(t.id)}"><span class="t">${esc(t.merchant)}</span><span class="v ${t.amountCents < 0 ? 'down' : 'up'}">${t.amountCents < 0 ? '−' : '+'}${money(Math.abs(t.amountCents))}</span><span class="s">${esc(t.date)} · ${esc(t.category || 'Uncategorized')} · ${esc(f.names.get(t.accountId) || '?')}</span></button>`).join('') || '<div class="empty">No transactions yet.</div>';
+
+// Daily balance history, worked backwards from today's balance through the recorded transactions.
+function history(f, days) {
+  const byDay = new Map(), openIds = new Set(f.open.map(a => a.id));
+  for (const t of f.recent) if (openIds.has(t.accountId)) byDay.set(t.date, (byDay.get(t.date) || 0) + t.amountCents);
+  const today = asDate(todayStr()), first = f.recent.length ? asDate(f.recent.at(-1).date) : today;
+  const span = Math.max(1, days || Math.round((today - first) / 864e5) + 1);
+  const points = [];
+  let value = f.netWorth;
+  for (const [day, sum] of byDay) if (day > todayStr()) value -= sum;
+  for (let i = 0; i <= span; i++) {
+    const d = new Date(today); d.setDate(d.getDate() - i);
+    const key = dayStr(d);
+    points.push({ day: key, value });
+    value -= byDay.get(key) || 0;
+  }
+  return points.reverse();
 }
+function chartSvg(points) {
+  const W = 360, H = 150, min = Math.min(...points.map(p => p.value)), max = Math.max(...points.map(p => p.value)), span = max - min || 1;
+  const x = i => (i / (points.length - 1 || 1)) * W, y = v => 8 + (1 - (v - min) / span) * (H - 16);
+  const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(p.value).toFixed(1)}`).join('');
+  const tone = points.at(-1).value >= points[0].value ? 'up' : 'down';
+  return `<svg id="chart" class="chart ${tone}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Balance over time">
+    <line class="base" x1="0" x2="${W}" y1="${y(points[0].value)}" y2="${y(points[0].value)}"/><path d="${line}"/><line class="cursor" x1="-9" x2="-9" y1="0" y2="${H}"/></svg>`;
+}
+function hero(f) {
+  const range = S.range || '1M', points = history(f, RANGES[range]);
+  S.points = points;
+  const change = points.at(-1).value - points[0].value, percent = points[0].value > 0 ? ` (${(Math.abs(change) / points[0].value * 100).toFixed(2)}%)` : '';
+  S.heroText = { value: money(f.netWorth), sub: `${signed(change)}${percent} · ${range === 'All' ? 'all time' : `past ${{ '1W': 'week', '1M': 'month', '3M': '3 months', '1Y': 'year' }[range]}`}`, tone: change >= 0 ? 'up' : 'down' };
+  return `<section class="hero"><p class="label">Total balance</p><p class="big" id="heroValue">${S.heroText.value}</p><p class="delta ${S.heroText.tone}" id="heroSub">${esc(S.heroText.sub)}</p>
+    ${chartSvg(points)}
+    <div class="ranges" role="group" aria-label="Chart range">${Object.keys(RANGES).map(r => `<button data-act="range" data-range="${r}" aria-pressed="${r === range}" class="${S.heroText.tone}">${r}</button>`).join('')}</div></section>`;
+}
+function wireChart() {
+  const svg = $('#chart'); if (!svg) return;
+  const value = $('#heroValue'), sub = $('#heroSub'), cursor = svg.querySelector('.cursor');
+  const move = e => {
+    const box = svg.getBoundingClientRect(), i = Math.round(Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)) * (S.points.length - 1));
+    const p = S.points[i], cx = (i / (S.points.length - 1 || 1)) * 360;
+    cursor.setAttribute('x1', cx); cursor.setAttribute('x2', cx);
+    value.textContent = money(p.value); sub.textContent = niceDay(p.day);
+  };
+  const reset = () => { cursor.setAttribute('x1', -9); cursor.setAttribute('x2', -9); value.textContent = S.heroText.value; sub.textContent = S.heroText.sub; };
+  svg.addEventListener('pointerdown', move); svg.addEventListener('pointermove', move);
+  for (const type of ['pointerup', 'pointerleave', 'pointercancel']) svg.addEventListener(type, reset);
+}
+
+function txRows(list, f, { byDay = true } = {}) {
+  let last = '';
+  return list.map(t => {
+    const name = prettyMerchant(t.merchant), head = byDay && t.date !== last ? `<h3 class="day">${esc(niceDay(t.date))}</h3>` : '';
+    last = t.date;
+    return `${head}<button class="item" data-act="editTx" data-id="${esc(t.id)}"><span class="avatar a${(name.charCodeAt(0) || 0) % 6}">${esc(name[0] || '?')}</span>
+      <span class="t">${esc(name)}</span><span class="v ${t.amountCents > 0 ? 'up' : ''}">${t.amountCents < 0 ? '−' : '+'}${money(Math.abs(t.amountCents))}</span>
+      <span class="s">${esc(byDay ? t.category || 'Uncategorized' : `${niceDay(t.date)} · ${t.category || 'Uncategorized'}`)}</span></button>`;
+  }).join('') || '<div class="empty">No transactions yet.</div>';
+}
+function accountsBlock(f) {
+  const loans = live(S.P.finance.loans);
+  return `<section class="block"><h2>Accounts</h2>${f.open.map(a => `<div class="item"><span class="avatar a0">${esc((a.institution || a.name || '?')[0])}</span><span class="t">${esc(a.name)}</span><span class="v">${money(f.balance(a))}</span><span class="s">${esc(a.type)}</span></div>`).join('') || '<div class="empty">No accounts. Add them in Personal Hub on your PC.</div>'}</section>
+    ${loans.length ? `<section class="block"><h2>Loans <span>${money(f.debt)}</span></h2>${loans.map(l => `<div class="item"><span class="avatar a3">%</span><span class="t">${esc(l.name)}</span><span class="v">${money(Math.round((Number(l.balance) || 0) * 100))}</span><span class="s">${esc(String(l.apr ?? '—'))}% APR</span></div>`).join('')}</section>` : ''}`;
+}
+function monthBars(f) {
+  const months = [], now = new Date();
+  for (let i = 5; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); months.push({ key: `${d.getFullYear()}-${pad(d.getMonth() + 1)}`, label: d.toLocaleDateString('en-US', { month: 'short' }), total: 0 }); }
+  for (const t of f.recent) if (t.amountCents < 0) { const m = months.find(x => String(t.date).startsWith(x.key)); if (m) m.total -= t.amountCents; }
+  const max = Math.max(1, ...months.map(m => m.total));
+  return `<svg class="bars" viewBox="0 0 360 150" role="img" aria-label="Spending for the last six months">${months.map((m, i) => { const h = Math.max(3, (m.total / max) * 100), x = i * 60 + 12; return `<rect x="${x}" y="${122 - h}" width="36" height="${h}" rx="6" class="${i === 5 ? 'now' : ''}"/><text x="${x + 18}" y="142">${m.label}</text><text class="amt" x="${x + 18}" y="${115 - h}">$${Math.round(m.total / 100).toLocaleString('en-US')}</text>`; }).join('')}</svg>`;
+}
+
 function appCounts() { const c = Object.fromEntries(STATUSES.map(s => [s, 0])); for (const a of live(S.P.career.applications)) c[a.status] = (c[a.status] || 0) + 1; return c; }
 
 function tabOverview() {
   const f = finance(), c = appCounts(), total = Object.values(c).reduce((a, b) => a + b, 0);
-  return `${kpis(f)}
-    <section class="card"><h2>Career pipeline <span>${total} total</span></h2><div class="pad pills wrap">${['applied', 'oa', 'interview', 'offer', 'rejected'].map(s => `<span class="pill" aria-pressed="false">${LABEL[s]}<b>${c[s]}</b></span>`).join('')}</div></section>
-    <section class="card"><h2>Recent transactions</h2>${txRows(f.recent.slice(0, 5), f)}</section>`;
+  return `${hero(f)}${accountsBlock(f)}
+    <section class="block"><h2>Recent activity</h2>${txRows(f.recent.slice(0, 5), f, { byDay: false })}</section>
+    <section class="block"><h2>Career <span>${total} total</span></h2><div class="pills wrap">${['applied', 'oa', 'interview', 'offer', 'rejected'].map(s => `<span class="pill" aria-pressed="false">${LABEL[s]}<b>${c[s]}</b></span>`).join('')}</div></section>`;
 }
 function tabFinance() {
   const f = finance();
-  return `${kpis(f)}
-    <section class="card"><h2>Accounts <span>${f.open.length}</span></h2>${f.open.map(a => `<div class="row"><span class="t">${esc(a.name)}</span><span class="v ${f.balance(a) < 0 ? 'down' : ''}">${money(f.balance(a))}</span><span class="s">${esc(a.institution || a.type)} · ${esc(a.type)}</span></div>`).join('') || '<div class="empty">No accounts. Add them in Personal Hub on your PC.</div>'}</section>
-    <section class="card"><h2>Budgets <span>${esc(f.month)}</span></h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="mono ${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('') || '<div class="empty">No budgets set for this month.</div>'}</section>
-    <section class="card"><h2>Recent transactions</h2>${txRows(f.recent.slice(0, 20), f)}</section>
-    <button class="fab" data-act="addTx">+ Add Transaction</button>`;
+  return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` · ${pct(f.rate)} saved`}</p>${monthBars(f)}</section>
+    ${f.budgets.length ? `<section class="block"><h2>Budgets</h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('')}</section>` : ''}
+    <section class="block"><h2>Activity</h2>${txRows(f.recent.slice(0, 60), f)}</section>
+    <button class="fab" data-act="addTx" aria-label="Add transaction">+</button>`;
 }
 function careerList() {
   const q = S.q.trim().toLowerCase();
@@ -246,9 +322,10 @@ const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, sy
 function render() {
   if (!S.P || !S.pass) return gate();
   const active = document.activeElement?.id, caret = document.activeElement?.selectionStart;
-  app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>PERSONAL HUB</h1><span class="sp"></span>${pill()}</header>
+  app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>${{ overview: 'Home', finance: 'Spending', career: 'Career', sync: 'Sync' }[S.tab]}</h1><span class="sp"></span>${pill()}</header>
     <main>${TABS[S.tab]()}</main>
-    <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${t[0].toUpperCase() + t.slice(1)}</span></button>`).join('')}</nav></div>`;
+    <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${{ overview: 'Home', finance: 'Spending', career: 'Career', sync: 'Sync' }[t]}</span></button>`).join('')}</nav></div>`;
+  wireChart();
   if (active === 'careerSearch') { const el = $('#careerSearch'); el.focus(); el.setSelectionRange(caret, caret); }
 }
 
@@ -349,6 +426,7 @@ async function scanQr() {
 // ───────────── actions ─────────────
 const ACTIONS = {
   scan: () => scanQr(),
+  range: b => { S.range = b.dataset.range; render(); },
   tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
   filter: b => { S.filter = b.dataset.status; render(); },
   sync: b => sync({ manual: true }),
