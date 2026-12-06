@@ -446,7 +446,7 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '6';
+export const APP_VERSION = '7';
 function offerUpdate() {
   if (document.querySelector('.update')) return;
   const bar = document.createElement('div');

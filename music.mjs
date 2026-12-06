@@ -47,7 +47,7 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
   const audio = new Audio();
   audio.preload = 'auto'; audio.setAttribute('playsinline', ''); audio.loop = true;
   const M = { tracks: null, lists: [], listsSha: null, loading: false, error: '', page: null, order: [], base: [], current: null, from: '', shuffle: false, repeat: 'all',
-    songs: new Map(), pending: new Map(), unlocked: false, last: 0, token: 0, seeking: false };
+    songs: new Map(), pending: new Map(), covers: new Map(), unlocked: false, last: 0, token: 0, seeking: false };
 
   // ───── persistent player (mini bar + full screen) and menu ─────
   const bar = document.createElement('div');
@@ -112,6 +112,28 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
     return saving;
   }
 
+  // ───── thumbnails (music/<id>-<hash>.jpg in the repo, kept in memory) ─────
+  const ART_PATH = /^music\/[a-f0-9]{20}-[a-f0-9]{8}\.(jpg|png)$/;
+  const coverOf = track => M.songs.get(track?.id)?.art || M.covers.get(track?.art)?.url || null;
+  const artSpan = (track, cls) => `<span class="art ${cls}" ${track ? `data-cover="${esc(track.id)}"` : ''}>${coverOf(track) ? `<img src="${coverOf(track)}" alt="">` : ICONS.note}</span>`;
+  function showCover(id) {
+    const url = coverOf(byId(id)); if (!url) return;
+    for (const el of document.querySelectorAll(`[data-cover="${CSS.escape(id)}"]`)) el.innerHTML = `<img src="${url}" alt="">`;
+  }
+  async function loadCover(track) {
+    if (!ART_PATH.test(track?.art || '') || M.covers.has(track.art)) return showCover(track?.id);
+    const entry = { url: null }; M.covers.set(track.art, entry);
+    try {
+      const response = await github(track.art);
+      if (!response.ok) throw new Error('missing');
+      entry.url = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type: track.art.endsWith('png') ? 'image/png' : 'image/jpeg' }));
+      showCover(track.id);
+      if (track.id === M.current) mediaSession();
+    } catch { M.covers.delete(track.art); }
+  }
+  const loadCovers = () => setTimeout(() => { for (const el of document.querySelectorAll('[data-cover]')) loadCover(byId(el.dataset.cover)); }, 0);
+  const firstWithArt = tracks => tracks.find(t => t.art) || null;
+
   const byId = id => M.tracks?.find(t => t.id === id);
   function collection(key) {
     const all = M.tracks || [];
@@ -148,7 +170,8 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
   const prefetch = () => { const next = neighbour(1); if (next) fetchSong(next).catch(() => {}); };
 
   function paintArt(el, track) {
-    const art = M.songs.get(track.id)?.art;
+    const art = coverOf(track);
+    el.dataset.cover = track.id;
     el.className = `art ${tone(track.title)}`;
     el.innerHTML = art ? `<img src="${art}" alt="">` : ICONS.note;
   }
@@ -165,7 +188,8 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
     const repeat = full.querySelector('[data-p=repeat]');
     repeat.classList.toggle('on', M.repeat !== 'off'); repeat.classList.toggle('one', M.repeat === 'one');
     const at = M.order.indexOf(M.current), upcoming = M.order.slice(at + 1, at + 31).map(byId).filter(Boolean);
-    full.querySelector('.queue div').innerHTML = upcoming.map(t => `<button type="button" class="song" data-p="jump" data-id="${esc(t.id)}"><span class="art ${tone(t.title)}">${ICONS.note}</span><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist || 'Unknown artist')}</span></button>`).join('') || '<p class="muted">Nothing else queued.</p>';
+    full.querySelector('.queue div').innerHTML = upcoming.map(t => `<button type="button" class="song" data-p="jump" data-id="${esc(t.id)}">${artSpan(t, tone(t.title))}<span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist || 'Unknown artist')}</span></button>`).join('') || '<p class="muted">Nothing else queued.</p>';
+    loadCover(track); loadCovers();
   }
   function playIcons() {
     const icon = audio.paused ? ICONS.play : ICONS.pause;
@@ -209,7 +233,7 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
   function mediaSession() {
     if (!('mediaSession' in navigator)) return;
     const track = byId(M.current); if (!track) return;
-    const art = M.songs.get(M.current)?.art;
+    const art = coverOf(track);
     navigator.mediaSession.metadata = new MediaMetadata({ title: track.title, artist: track.artist || 'Unknown artist', album: M.from || 'Personal Hub', artwork: [{ src: art || 'icon-512.png', sizes: '512x512' }] });
     const handlers = { play: () => audio.play(), pause: () => audio.pause(), previoustrack: () => skip(-1), nexttrack: () => skip(1), seekto: d => { audio.currentTime = d.seekTime; M.last = d.seekTime; } };
     for (const [action, handler] of Object.entries(handlers)) try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* unsupported */ }
@@ -286,29 +310,32 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
   function stop() {
     audio.pause(); audio.removeAttribute('src'); M.token++;
     for (const id of [...M.songs.keys()]) release(id);
+    for (const { url } of M.covers.values()) if (url) URL.revokeObjectURL(url);
+    M.covers.clear();
     M.tracks = null; M.lists = []; M.current = null; M.order = []; M.page = null;
     bar.hidden = true; full.hidden = true; closeMenu(); document.body.classList.remove('has-player', 'player-open');
   }
 
   // ───── pages ─────
   function libraryPage() {
-    const tile = (key, name, sub, cls, round) => `<button class="song" data-act="openList" data-id="${esc(key)}"><span class="art ${cls}${round ? ' round' : ''}">${ICONS.note}</span><span class="t">${esc(name)}</span><span class="s">${esc(sub)}</span></button>`;
+    const tile = (key, name, sub, cls, round, picture) => `<button class="song" data-act="openList" data-id="${esc(key)}">${artSpan(picture, `${cls}${round ? ' round' : ''}`)}<span class="t">${esc(name)}</span><span class="s">${esc(sub)}</span></button>`;
     const count = n => `${n} song${n === 1 ? '' : 's'}`;
     const artists = [...new Set((M.tracks || []).map(t => t.artist || 'Unknown artist'))].sort();
     return `<div class="sp-head"><h2>Your Library</h2><button class="ic" data-act="newList" aria-label="New playlist">${ICONS.plus}</button><button class="chip" data-act="reloadSongs">Refresh</button></div>
-      ${M.tracks?.length ? `${tile('all', 'All Songs', `Playlist · ${count(M.tracks.length)}`, 'liked')}${M.lists.map(l => tile(l.id, l.name, `Playlist · ${count(l.tracks.filter(byId).length)}`, tone(l.name))).join('')}${artists.map(a => tile(`artist:${a}`, a, 'Artist', tone(a), true)).join('')}`
+      ${M.tracks?.length ? `${tile('all', 'All Songs', `Playlist · ${count(M.tracks.length)}`, 'liked')}${M.lists.map(l => tile(l.id, l.name, `Playlist · ${count(l.tracks.filter(byId).length)}`, tone(l.name), false, firstWithArt(l.tracks.map(byId).filter(Boolean)))).join('')}${artists.map(a => tile(`artist:${a}`, a, 'Artist', tone(a), true, firstWithArt(M.tracks.filter(t => (t.artist || 'Unknown artist') === a)))).join('')}`
         : `<div class="empty">${M.loading ? 'Loading…' : M.error ? esc(M.error) : 'No songs yet. On your PC: Personal Hub → Settings → Music.'}</div>`}`;
   }
   function listPage(source) {
     const minutes = source.tracks.reduce((s, t) => s + (t.size || 0), 0) / 1048576;
     return `<div class="sp-hero ${M.page === 'all' ? 'liked' : tone(source.name)}-wash"><button class="ic back" data-act="backToLibrary" aria-label="Back to library">${ICONS.back}</button>
-        <span class="art ${M.page === 'all' ? 'liked' : tone(source.name)}">${ICONS.note}</span><h2>${esc(source.name)}</h2><p>${esc(source.sub)} · ${source.tracks.length} songs · ${minutes.toFixed(0)} MB</p></div>
+        ${artSpan(M.page === 'all' ? null : firstWithArt(source.tracks), M.page === 'all' ? 'liked' : tone(source.name))}<h2>${esc(source.name)}</h2><p>${esc(source.sub)} · ${source.tracks.length} songs · ${minutes.toFixed(0)} MB</p></div>
       <div class="sp-actions">${source.list ? `<button class="chip" data-act="deleteList" data-id="${esc(source.list.id)}">Delete</button>` : ''}<span class="grow"></span><button class="ic ${M.shuffle ? 'on' : ''}" data-act="shufflePlay" aria-label="Shuffle play">${ICONS.shuffle}</button><button class="play" data-act="playAll" aria-label="Play" ${source.tracks.length ? '' : 'disabled'}>${ICONS.play}</button></div>
-      ${source.tracks.map(t => `<div class="line"><button class="song ${t.id === M.current ? 'now' : ''}" data-act="playSong" data-id="${esc(t.id)}"><span class="art ${tone(t.title)}">${ICONS.note}</span><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist || 'Unknown artist')}</span></button><button class="ic" data-act="songMenu" data-id="${esc(t.id)}" aria-label="Options for ${esc(t.title)}">${ICONS.more}</button></div>`).join('') || '<div class="empty">Empty playlist. Use ••• on a song in All Songs to add it.</div>'}`;
+      ${source.tracks.map(t => `<div class="line"><button class="song ${t.id === M.current ? 'now' : ''}" data-act="playSong" data-id="${esc(t.id)}">${artSpan(t, tone(t.title))}<span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist || 'Unknown artist')}</span></button><button class="ic" data-act="songMenu" data-id="${esc(t.id)}" aria-label="Options for ${esc(t.title)}">${ICONS.more}</button></div>`).join('') || '<div class="empty">Empty playlist. Use ••• on a song in All Songs to add it.</div>'}`;
   }
   function view() {
     if (!M.tracks && !M.loading && !M.error) load();
     const source = M.page && M.tracks ? collection(M.page) : null;
+    loadCovers();
     return `<div class="sp">${source ? listPage(source) : libraryPage()}</div>`;
   }
 
