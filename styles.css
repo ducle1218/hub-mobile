@@ -21,7 +21,7 @@ h1, h2, h3, p { margin: 0; }
 .shell { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; padding: calc(10px + var(--top)) calc(14px + var(--right)) 10px calc(14px + var(--left)); background: rgba(10, 17, 29, .96); border-bottom: 1px solid var(--line); backdrop-filter: blur(8px); }
 .top h1 { font-size: 13px; letter-spacing: .14em; color: var(--bright); font-weight: 700; }
-.top .mark { width: 30px; height: 30px; border-radius: 6px; background: var(--cy); color: #04121a; display: grid; place-items: center; font: 700 13px var(--mono); }
+.top .mark { width: 30px; height: 30px; border-radius: 7px; display: block; }
 .top .sp { flex: 1; }
 .sync-pill { min-height: 32px; padding: 0 12px; border-radius: 16px; border: 1px solid var(--line); background: var(--inner); color: var(--muted); font: 600 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 .sync-pill.ok { color: var(--up); } .sync-pill.bad { color: var(--warn); } .sync-pill.busy { color: var(--cy); }
@@ -104,7 +104,7 @@ label > input, label > select, label > textarea { text-transform: none; letter-s
 
 /* setup / unlock */
 .gate { min-height: 100vh; min-height: 100dvh; display: grid; align-content: center; gap: 16px; padding: calc(24px + var(--top)) calc(20px + var(--right)) calc(24px + var(--bottom)) calc(20px + var(--left)); max-width: 460px; margin: 0 auto; }
-.gate .mark { width: 52px; height: 52px; font-size: 20px; border-radius: 10px; background: var(--cy); color: #04121a; display: grid; place-items: center; font-family: var(--mono); font-weight: 700; }
+.gate .mark { width: 64px; height: 64px; border-radius: 14px; display: block; }
 .gate h1 { font: 700 18px var(--mono); letter-spacing: .12em; color: var(--bright); }
 .err { color: var(--down); font-size: 13px; min-height: 18px; }
 .log { list-style: none; margin: 0; padding: 0; font: 12px/1.5 var(--mono); }

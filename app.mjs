@@ -169,7 +169,7 @@ const fail = message => { S.error = message; render(); };
 // ───────────── rendering ─────────────
 function gate() {
   const setup = !S.cfg;
-  app.innerHTML = `<div class="gate"><div class="mark">PH</div><h1>PERSONAL HUB</h1>
+  app.innerHTML = `<div class="gate"><img class="mark" src="icon.svg" alt=""><h1>PERSONAL HUB</h1>
     <p class="muted">${setup ? 'Pair this phone with your encrypted vault. Your data is decrypted only on this device.' : `Vault for <span class="mono cy">${esc(S.cfg.repo)}</span> is locked.`}</p>
     <form class="form" id="gateForm" autocomplete="off">
       ${setup ? `<label>Setup code or link<textarea name="code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste the code copied from Personal Hub → Settings → Phone Sync">${esc(S.draft || '')}</textarea></label>${S.pairing ? `<p class="up">✓ Setup found for <span class="mono">${esc(S.pairing.repo)}</span></p>` : ''}` : ''}
@@ -245,7 +245,7 @@ const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, sy
 function render() {
   if (!S.P || !S.pass) return gate();
   const active = document.activeElement?.id, caret = document.activeElement?.selectionStart;
-  app.innerHTML = `<div class="shell"><header class="top"><div class="mark">PH</div><h1>PERSONAL HUB</h1><span class="sp"></span>${pill()}</header>
+  app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>PERSONAL HUB</h1><span class="sp"></span>${pill()}</header>
     <main>${TABS[S.tab]()}</main>
     <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${t[0].toUpperCase() + t.slice(1)}</span></button>`).join('')}</nav></div>`;
   if (active === 'careerSearch') { const el = $('#careerSearch'); el.focus(); el.setSelectionRange(caret, caret); }
