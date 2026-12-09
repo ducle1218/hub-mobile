@@ -284,7 +284,7 @@ function appCounts() { const c = Object.fromEntries(STATUSES.map(s => [s, 0])); 
 
 function tabOverview() {
   const f = finance(), c = appCounts(), total = Object.values(c).reduce((a, b) => a + b, 0);
-  return `${hero(f)}${cameraButtons()}${accountsBlock(f)}
+  return `${hero(f)}${accountsBlock(f)}
     <section class="block"><h2>Recent activity</h2>${txRows(f.recent.slice(0, 5), f, { byDay: false })}</section>
     <section class="block"><h2>Career <span>${total} total</span></h2><div class="pills wrap">${['applied', 'oa', 'interview', 'offer', 'rejected'].map(s => `<span class="pill" aria-pressed="false">${LABEL[s]}<b>${c[s]}</b></span>`).join('')}</div></section>`;
 }
@@ -292,7 +292,7 @@ function tabFinance() {
   const f = finance();
   return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` · ${pct(f.rate)} saved`}</p>${monthBars(f)}</section>
     ${f.budgets.length ? `<section class="block"><h2>Budgets</h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('')}</section>` : ''}
-    ${cameraButtons()}
+    <div class="btns"><button class="btn" type="button" data-act="receipt">Scan receipt</button></div>
     <section class="block"><h2>Activity</h2>${txRows(f.recent.slice(0, 60), f)}</section>
     <button class="fab" data-act="addTx" aria-label="Add transaction">+</button>`;
 }
@@ -311,7 +311,7 @@ function tabCareer() {
 }
 function tabSync() {
   const m = S.meta;
-  return `<section class="card"><h2>Vault <span>${esc(S.cfg.repo)}</span></h2><div class="pad form">
+  return `<section class="card"><h2>Photos</h2><div class="pad form"><p class="muted">Takes a photo or picks one, then saves it on your PC as a PNG.</p><div class="btns"><button class="btn primary" type="button" data-act="photo">Send photo to PC</button></div></div></section>${esc(S.cfg.repo)}</span></h2><div class="pad form">
       <p class="mono">${S.syncing ? 'Syncing…' : m.lastSyncAt ? `Last synced ${esc(new Date(m.lastSyncAt).toLocaleString())}` : 'Not synced yet'}</p>
       <p class="${m.dirty ? 'warn' : 'muted'}">${m.dirty ? 'Edits saved on this phone, waiting to sync.' : 'Everything is in sync.'}${navigator.onLine ? '' : ' You are offline.'}</p>
       <div class="btns"><button class="btn primary" data-act="sync" data-manual="1" ${S.syncing ? 'disabled' : ''}>Sync now</button>
@@ -430,13 +430,17 @@ async function scanQr() {
 
 // ───────────── photos for the PC ─────────────
 // The phone only takes the picture. It is encrypted here; the PC reads receipts and saves other photos as PNG.
+let sendingUntil = 0;
 function sendImage(kind) {
   if (!S.cfg?.token) return toast('No token on this phone. Pair again.');
   const input = document.createElement('input');
   input.type = 'file'; input.accept = 'image/*';
+  // The camera sends the app to the background; do not let an update reload it meanwhile.
+  sendingUntil = Date.now() + 10 * 60_000;
+  input.oncancel = () => { sendingUntil = 0; };
   input.onchange = async () => {
     const file = input.files[0];
-    if (!file) return;
+    if (!file) { sendingUntil = 0; return; }
     try {
       toast('Encrypting and sending…');
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -449,12 +453,12 @@ function sendImage(kind) {
       const takenAt = new Date(file.lastModified || Date.now()).toISOString();
       const envelope = await encryptVault({ kind, image, takenAt }, S.pass, { deviceId: S.cfg.deviceId });
       await sendToInbox({ repo: S.cfg.repo, token: S.cfg.token, kind, envelope });
-      toast(kind === 'receipt' ? 'Sent. Open Finance on your PC.' : 'Sent. It lands in Phone Photos on your PC.');
+      toast(kind === 'receipt' ? 'Sent. Open Finance on your PC.' : 'Sent. Press Photos at the top of Personal Hub on your PC.');
     } catch (error) { toast(error.code === 'network' || !navigator.onLine ? 'Offline. Try again later.' : error.message || 'Could not send'); }
+    finally { sendingUntil = 0; }
   };
   input.click();
 }
-const cameraButtons = () => '<div class="btns two"><button class="btn" type="button" data-act="receipt">Scan receipt</button><button class="btn" type="button" data-act="photo">Send photo to PC</button></div>';
 
 // ───────────── actions ─────────────
 const ACTIONS = {
@@ -477,18 +481,25 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '8';
+export const APP_VERSION = '9';
 async function applyUpdate() {
   try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
   location.reload();
 }
-// On the lock screen a reload costs nothing, so update there without asking (once per version, so a slow server
-// cannot cause a reload loop). While unlocked, only offer it: reloading would lock the vault mid-use.
-function offerUpdate(version) {
-  const idle = !S.pass && !S.pairing && !sheet.open && !document.querySelector('.scanner') && !document.querySelector('#gateForm [name=pass]')?.value && !document.querySelector('#gateForm [name=code]')?.value;
+// Updates install themselves: at once on the lock screen, otherwise when you come back to the app after being away.
+// A reload locks the vault, so it never happens while something is open, being typed, sending or playing.
+// Each version is tried once, so a slow server cannot cause a reload loop; the bar stays as the fallback.
+let hiddenAt = 0;
+const AWAY = 2 * 60_000;
+async function offerUpdate(version, away) {
+  // Coming back to the app also starts a sync; let it and any local save finish first.
+  for (let i = 0; S.syncing && i < 60; i++) await new Promise(r => setTimeout(r, 500));
+  await persistLoop;
+  const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement.value;
+  const gateFilled = document.querySelector('#gateForm [name=pass]')?.value || document.querySelector('#gateForm [name=code]')?.value;
+  const free = !S.pairing && !sheet.open && !document.querySelector('.scanner') && !typing && !gateFilled && !S.syncing && Date.now() > sendingUntil && !music.playing();
   let tried = true;
-  try { tried = sessionStorage.getItem('hub-update') === version; if (idle && !tried) sessionStorage.setItem('hub-update', version); } catch { /* no storage: just offer */ }
-  if (idle && !tried) return applyUpdate();
+  try { tried = sessionStorage.getItem('hub-update') === version; if (free && !tried && (!S.pass || away)) { sessionStorage.setItem('hub-update', version); return applyUpdate(); } } catch { /* no storage: just offer */ }
   if (document.querySelector('.update')) return;
   const bar = document.createElement('div');
   bar.className = 'update';
@@ -496,16 +507,19 @@ function offerUpdate(version) {
   bar.querySelector('button').addEventListener('click', applyUpdate);
   document.body.append(bar);
 }
-async function checkForUpdate() {
+async function checkForUpdate(away = false) {
   try {
     const response = await fetch(`version.json?t=${Date.now()}`, { cache: 'no-store' });
     if (!response.ok) return;
     const version = String((await response.json()).version);
-    if (version !== APP_VERSION) await offerUpdate(version);
+    if (version !== APP_VERSION) await offerUpdate(version, away);
   } catch { /* offline */ }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
-setInterval(checkForUpdate, 10 * 60_000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') { hiddenAt = Date.now(); return; }
+  checkForUpdate(hiddenAt > 0 && Date.now() - hiddenAt > AWAY);
+});
+setInterval(() => checkForUpdate(), 10 * 60_000);
 checkForUpdate();
 
 // ───────────── boot ─────────────

@@ -1,5 +1,5 @@
 // Offline app shell. Only same-origin static files are cached; GitHub API calls are never intercepted.
-const VERSION = 'hub-mobile-v8';
+const VERSION = 'hub-mobile-v9';
 const SHELL = ['./', './index.html', './styles.css', './app.mjs', './music.mjs', './jsqr.js', './crypto.mjs', './sync.mjs', './manifest.webmanifest', './icon.svg', './apple-touch-icon.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', event => {

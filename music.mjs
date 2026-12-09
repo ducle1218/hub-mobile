@@ -350,5 +350,5 @@ export function createMusic({ getCfg, esc, toast, rerender }) {
     deleteList: b => { if (!confirm('Delete this playlist? The songs stay in your library.')) return; const id = b.dataset.id; M.page = null; editLists(lists => { const i = lists.findIndex(l => l.id === id); if (i >= 0) lists.splice(i, 1); }); },
     reloadSongs: () => load(true)
   };
-  return { view, actions, stop };
+  return { view, actions, stop, playing: () => !audio.paused };
 }
