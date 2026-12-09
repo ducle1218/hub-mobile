@@ -2,7 +2,7 @@
 // the pairing config (repo + token) and a few non-sensitive flags. Nothing is ever sent anywhere but GitHub, as ciphertext.
 import { encryptVault, decryptVault, VaultError } from './crypto.mjs';
 import { createMusic } from './music.mjs';
-import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, upsert, remove, live, uuid } from './sync.mjs';
+import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, sendToInbox, upsert, remove, live, uuid } from './sync.mjs';
 
 const $ = s => document.querySelector(s);
 const app = $('#app'), sheet = $('#sheet');
@@ -284,7 +284,7 @@ function appCounts() { const c = Object.fromEntries(STATUSES.map(s => [s, 0])); 
 
 function tabOverview() {
   const f = finance(), c = appCounts(), total = Object.values(c).reduce((a, b) => a + b, 0);
-  return `${hero(f)}${accountsBlock(f)}
+  return `${hero(f)}${cameraButtons()}${accountsBlock(f)}
     <section class="block"><h2>Recent activity</h2>${txRows(f.recent.slice(0, 5), f, { byDay: false })}</section>
     <section class="block"><h2>Career <span>${total} total</span></h2><div class="pills wrap">${['applied', 'oa', 'interview', 'offer', 'rejected'].map(s => `<span class="pill" aria-pressed="false">${LABEL[s]}<b>${c[s]}</b></span>`).join('')}</div></section>`;
 }
@@ -292,6 +292,7 @@ function tabFinance() {
   const f = finance();
   return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` · ${pct(f.rate)} saved`}</p>${monthBars(f)}</section>
     ${f.budgets.length ? `<section class="block"><h2>Budgets</h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('')}</section>` : ''}
+    ${cameraButtons()}
     <section class="block"><h2>Activity</h2>${txRows(f.recent.slice(0, 60), f)}</section>
     <button class="fab" data-act="addTx" aria-label="Add transaction">+</button>`;
 }
@@ -427,10 +428,40 @@ async function scanQr() {
   tick();
 }
 
+// ───────────── photos for the PC ─────────────
+// The phone only takes the picture. It is encrypted here; the PC reads receipts and saves other photos as PNG.
+function sendImage(kind) {
+  if (!S.cfg?.token) return toast('No token on this phone. Pair again.');
+  const input = document.createElement('input');
+  input.type = 'file'; input.accept = 'image/*';
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    try {
+      toast('Encrypting and sending…');
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const [side, quality] = kind === 'receipt' ? [2400, .75] : [4032, .92];
+      const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height)), canvas = document.createElement('canvas');
+      canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const image = canvas.toDataURL('image/jpeg', quality).split(',')[1];
+      bitmap.close();
+      const takenAt = new Date(file.lastModified || Date.now()).toISOString();
+      const envelope = await encryptVault({ kind, image, takenAt }, S.pass, { deviceId: S.cfg.deviceId });
+      await sendToInbox({ repo: S.cfg.repo, token: S.cfg.token, kind, envelope });
+      toast(kind === 'receipt' ? 'Sent. Open Finance on your PC.' : 'Sent. It lands in Phone Photos on your PC.');
+    } catch (error) { toast(error.code === 'network' || !navigator.onLine ? 'Offline. Try again later.' : error.message || 'Could not send'); }
+  };
+  input.click();
+}
+const cameraButtons = () => '<div class="btns two"><button class="btn" type="button" data-act="receipt">Scan receipt</button><button class="btn" type="button" data-act="photo">Send photo to PC</button></div>';
+
 // ───────────── actions ─────────────
 const ACTIONS = {
   ...music.actions,
   scan: () => scanQr(),
+  receipt: () => sendImage('receipt'),
+  photo: () => sendImage('photo'),
   range: b => { S.range = b.dataset.range; render(); },
   tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
   filter: b => { S.filter = b.dataset.status; render(); },
@@ -446,22 +477,31 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '7';
-function offerUpdate() {
+export const APP_VERSION = '8';
+async function applyUpdate() {
+  try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
+  location.reload();
+}
+// On the lock screen a reload costs nothing, so update there without asking (once per version, so a slow server
+// cannot cause a reload loop). While unlocked, only offer it: reloading would lock the vault mid-use.
+function offerUpdate(version) {
+  const idle = !S.pass && !S.pairing && !sheet.open && !document.querySelector('.scanner') && !document.querySelector('#gateForm [name=pass]')?.value && !document.querySelector('#gateForm [name=code]')?.value;
+  let tried = true;
+  try { tried = sessionStorage.getItem('hub-update') === version; if (idle && !tried) sessionStorage.setItem('hub-update', version); } catch { /* no storage: just offer */ }
+  if (idle && !tried) return applyUpdate();
   if (document.querySelector('.update')) return;
   const bar = document.createElement('div');
   bar.className = 'update';
   bar.innerHTML = '<span>Update available</span><button type="button">Reload</button>';
-  bar.querySelector('button').addEventListener('click', async () => {
-    try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
-    location.reload();
-  });
+  bar.querySelector('button').addEventListener('click', applyUpdate);
   document.body.append(bar);
 }
 async function checkForUpdate() {
   try {
     const response = await fetch(`version.json?t=${Date.now()}`, { cache: 'no-store' });
-    if (response.ok && String((await response.json()).version) !== APP_VERSION) offerUpdate();
+    if (!response.ok) return;
+    const version = String((await response.json()).version);
+    if (version !== APP_VERSION) await offerUpdate(version);
   } catch { /* offline */ }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });

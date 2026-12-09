@@ -147,6 +147,24 @@ export async function syncVault({ local, passphrase, client, deviceId, allowCrea
   throw new SyncError('conflict', 'Could not settle a conflict after several tries. Try again.');
 }
 
+// ───────── photos for the PC ─────────
+// Each upload gets its own branch with a single parentless commit, so deleting the branch leaves no history.
+export async function sendToInbox({ repo, token, kind, envelope, id = crypto.randomUUID(), fetchImpl = (...a) => fetch(...a), base = 'https://api.github.com' }) {
+  if (!REPO_RE.test(String(repo || ''))) throw new SyncError('bad-repo', 'Repository must look like owner/name');
+  try { validateEnvelope(envelope); } catch { throw new SyncError('plaintext-blocked', 'Refusing to upload a photo that is not encrypted'); }
+  const post = async (route, body) => {
+    let response;
+    try { response = await fetchImpl(`${base}/repos/${repo}/git/${route}`, { method: 'POST', cache: 'no-store', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+    catch { throw new SyncError('network', 'No connection to GitHub'); }
+    if (!response.ok) throw new SyncError('github', `GitHub refused the photo (HTTP ${response.status})`, response.status);
+    return response.json();
+  };
+  const blob = await post('blobs', { content: JSON.stringify(envelope), encoding: 'utf-8' });
+  const tree = await post('trees', { tree: [{ path: 'item.enc.json', mode: '100644', type: 'blob', sha: blob.sha }] });
+  const commit = await post('commits', { message: 'inbox', tree: tree.sha, parents: [] });
+  await post('refs', { ref: `refs/heads/inbox/${kind}-${id}`, sha: commit.sha });
+}
+
 // ───────── record helpers used by the UI ─────────
 export const uuid = () => crypto.randomUUID();
 export function upsert(payload, section, kind, record, nowIso = new Date().toISOString()) {
