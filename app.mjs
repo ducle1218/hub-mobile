@@ -524,9 +524,10 @@ async function uploadImages(kind, items) {
         const envelope = await encryptVault({ kind: itemKind, ...media, takenAt: item.takenAt }, S.pass, { deviceId: cfg.deviceId });
         if (S.cfg !== cfg || !S.pass || !cfg.token) return;
         await sendToInbox({ repo: cfg.repo, token: cfg.token, kind: itemKind, envelope, id: item.id });
-        sent++;
+        sent++; logLine(true, `Sent ${itemKind === 'receipt' ? 'receipt' : itemKind} to PC (${index + 1} of ${items.length})`); persist();
       } catch (error) {
         problem = error.code === 'network' || !navigator.onLine ? 'Offline. Try again later.' : error.message || 'Could not send';
+        logLine(false, `Could not send ${kind === 'receipt' ? 'receipt' : 'photo or video'}: ${problem}`); persist();
         if (kind === 'photo' && S.cfg === cfg && S.pass && !/limit is/.test(problem)) failedPhotos.push(item);
       }
     }
@@ -578,9 +579,10 @@ async function locFlush() {
       await sendToInbox({ repo: cfg.repo, token: cfg.token, kind: 'loc', envelope, id: uuid() });
       queue = ((await kv.get('locq')) || []).filter(p => !batch.some(b => b.t === p.t && b.src === p.src));
       await kv.set('locq', queue);
+      logLine(true, `Sent ${batch.length} location point${batch.length === 1 ? '' : 's'} to PC`); persist();
     }
     S.locStatus = 'Location sent to your PC.';
-  } catch (error) { S.locStatus = error.code === 'network' || !navigator.onLine ? 'Offline. Locations will send later.' : error.message || 'Could not send location'; }
+  } catch (error) { S.locStatus = error.code === 'network' || !navigator.onLine ? 'Offline. Locations will send later.' : error.message || 'Could not send location'; if (S.locStatus !== 'Offline. Locations will send later.') { logLine(false, `Could not send location: ${S.locStatus}`); persist(); } }
   finally { locBusy = false; if (S.tab === 'sync') render(); }
 }
 async function locAdd(points) { await kv.set('locq', enqueue((await kv.get('locq')) || [], points)); return locFlush(); }
@@ -639,7 +641,7 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '12';
+export const APP_VERSION = '13';
 async function applyUpdate() {
   try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
   location.reload();
