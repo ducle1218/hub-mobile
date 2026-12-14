@@ -3,6 +3,7 @@
 import { encryptVault, decryptVault, VaultError, toB64 } from './crypto.mjs';
 import { createMusic } from './music.mjs';
 import * as bio from './biometric.mjs';
+import { parseTapLines, buildPayload, enqueue, captureNow, MAX_BATCH } from './location.mjs';
 import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, sendToInbox, upsert, remove, live, uuid } from './sync.mjs';
 
 const $ = s => document.querySelector(s);
@@ -120,7 +121,7 @@ async function sync({ manual = false } = {}) {
   } finally { S.syncing = false; render(); persist(); }
 }
 window.addEventListener('online', () => sync());
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { sync(); locOpen(); } });
 setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 5 * 60_000);
 
 // ───────────── pairing / unlock ─────────────
@@ -164,7 +165,7 @@ async function unlockWith(pass, viaBio = false) {
       const r = await syncVault({ local: ensureShape(null), passphrase: pass, client: createGitHubClient({ repo: S.cfg.repo, token: S.cfg.token }), deviceId: S.cfg.deviceId, allowCreate: false });
       S.P = ensureShape(r.payload);
     }
-    S.pass = pass; render(); sync();
+    S.pass = pass; render(); sync(); locOpen();
   } catch (error) {
     S.P = null;
     if (viaBio && error instanceof VaultError) { await kv.del('bio'); S.bio = null; return fail('The saved Face ID passphrase no longer matches the vault. Type the passphrase, then turn Face ID on again.'); }
@@ -334,6 +335,10 @@ function tabSync() {
       <div class="btns"><button class="btn primary" type="button" data-act="photo" ${uploading ? 'disabled' : ''}>Send photos &amp; videos to PC</button>
       <button class="btn" data-act="retryPhotos" ${uploading || !failedPhotos.length ? 'hidden' : ''}>Retry failed photos</button></div>
       <p class="muted" role="status" id="photoStatus">${esc(photoStatus)}</p></div></section>
+      <section class="card"><h2>Location for my PC</h2><div class="pad form"><p class="muted">Sends your location to your PC, encrypted, when you open this app or tap to pay. It never goes anywhere else. It is not live tracking, and a powered-off phone cannot report. For a lost phone use Apple Find My.</p>
+      <button class="btn ${S.locOn ? 'danger' : 'primary'}" data-act="${S.locOn ? 'locOff' : 'locOn'}">${S.locOn ? 'Turn off and delete queued locations' : 'Turn on location sharing'}</button>
+      <div class="btns" ${S.locOn ? '' : 'hidden'}><button class="btn" data-act="locNow">Share my location now</button><button class="btn" data-act="locImport">Import Apple Pay taps</button></div>
+      <p class="muted" role="status">${esc(S.locStatus || '')}</p></div></section>
       ${S.bioOk ? `<section class="card"><h2>Face ID</h2><div class="pad form"><p class="muted">${S.bio ? 'Unlock this app with Face ID instead of typing the passphrase. The passphrase still works.' : 'Unlock faster without typing the passphrase. It stays the fallback.'}</p>
       <button class="btn ${S.bio ? 'danger' : 'primary'}" data-act="${S.bio ? 'bioOff' : 'bioOn'}">${S.bio ? 'Turn off Face ID unlock' : 'Turn on Face ID unlock'}</button></div></section>` : ''}
       <section class="card"><h2>Sync <span class="mono">${esc(S.cfg.repo)}</span></h2><div class="pad form">
@@ -557,7 +562,62 @@ function sendImage(kind) {
 }
 
 // ───────────── actions ─────────────
+// ───────────── location for the PC ─────────────
+// Points are encrypted with the vault passphrase and sent through the same private inbox as photos. They queue on
+// this phone only while waiting to send. Turning sharing off deletes the queue.
+let locBusy = false, lastOpenFix = 0;
+async function locFlush() {
+  if (locBusy || !S.locOn || !S.pass || !S.cfg?.token || !navigator.onLine) return;
+  locBusy = true;
+  const cfg = S.cfg;
+  try {
+    let queue = (await kv.get('locq')) || [];
+    while (queue.length && S.locOn && S.pass && S.cfg === cfg) {
+      const batch = queue.slice(0, MAX_BATCH);
+      const envelope = await encryptVault(buildPayload(batch), S.pass, { deviceId: cfg.deviceId });
+      await sendToInbox({ repo: cfg.repo, token: cfg.token, kind: 'loc', envelope, id: uuid() });
+      queue = ((await kv.get('locq')) || []).filter(p => !batch.some(b => b.t === p.t && b.src === p.src));
+      await kv.set('locq', queue);
+    }
+    S.locStatus = 'Location sent to your PC.';
+  } catch (error) { S.locStatus = error.code === 'network' || !navigator.onLine ? 'Offline. Locations will send later.' : error.message || 'Could not send location'; }
+  finally { locBusy = false; if (S.tab === 'sync') render(); }
+}
+async function locAdd(points) { await kv.set('locq', enqueue((await kv.get('locq')) || [], points)); return locFlush(); }
+async function locOpen() {
+  if (!S.locOn || !S.pass || Date.now() - lastOpenFix < 10 * 60_000) return locFlush();
+  lastOpenFix = Date.now();
+  try { await locAdd([await captureNow('open')]); } catch { /* no fix this time; stay quiet */ }
+}
+async function locSetOn(on) {
+  S.locOn = on; await kv.set('locOn', on);
+  if (!on) { await kv.del('locq'); S.locStatus = 'Location sharing is off. Delete saved locations on your PC in Settings.'; }
+  else { S.locStatus = ''; lastOpenFix = 0; }
+  render(); if (on) locOpen();
+}
+async function locNow() {
+  S.locStatus = 'Getting your location…'; render();
+  try { await locAdd([await captureNow('manual')]); toast('Location sent'); }
+  catch (error) { S.locStatus = error.message; render(); }
+}
+function locImport() {
+  const input = document.createElement('input');
+  input.type = 'file'; input.accept = 'text/plain,.txt,.csv';
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0]; if (!file) return;
+    if (file.size > 1048576) { S.locStatus = 'That file is too big to be a tap log.'; return render(); }
+    const last = (await kv.get('locTapT')) || 0;
+    const points = parseTapLines(await file.text()).filter(p => p.t > last);
+    if (!points.length) { S.locStatus = 'No new Apple Pay taps in that file.'; return render(); }
+    await kv.set('locTapT', Math.max(...points.map(p => p.t)));
+    S.locStatus = `Importing ${points.length} tap${points.length === 1 ? '' : 's'}…`; render();
+    await locAdd(points);
+  });
+  input.click();
+}
+
 const ACTIONS = {
+  locOn: () => locSetOn(true), locOff: () => locSetOn(false), locNow: () => locNow(), locImport: () => locImport(),
   ...music.actions,
   scan: () => scanQr(),
   receipt: () => sendImage('receipt'),
@@ -573,13 +633,13 @@ const ACTIONS = {
   pickStatus: b => { const f = b.closest('form'); f.status.value = b.dataset.status; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); },
   lock: () => { music.stop(); failedPhotos = []; photoStatus = ''; S.pass = null; S.P = null; S.error = ''; render(); },
   clearToken: async () => { if (!confirm('Remove the GitHub token from this phone? You will need to pair again to sync.')) return; S.cfg.token = ''; await kv.set('cfg', S.cfg); logLine(true, 'Token cleared from this phone'); render(); persist(); },
-  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.bio = null; music.stop(); failedPhotos = []; photoStatus = ''; S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
+  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.bio = null; S.locOn = false; music.stop(); failedPhotos = []; photoStatus = ''; S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
 };
 document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b && ACTIONS[b.dataset.act] && (!sheet.contains(b) || b.dataset.act === 'pickStatus')) ACTIONS[b.dataset.act](b); });
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '11';
+export const APP_VERSION = '12';
 async function applyUpdate() {
   try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
   location.reload();
@@ -636,6 +696,7 @@ checkForUpdate();
     S.cfg = (await kv.get('cfg')) || null;
     S.meta = { ...S.meta, ...((await kv.get('meta')) || {}) };
     S.bio = (await kv.get('bio')) || null;
+    S.locOn = (await kv.get('locOn')) === true;
     S.bioOk = await bio.isSupported();
   } catch (error) { S.error = error.message; }
   if (S.pairing && !S.cfg) S.cfg = null;
