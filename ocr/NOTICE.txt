@@ -1,0 +1,1 @@
+Tesseract.js 6.0.1 (LICENSE.md), tesseract.js-core 6.0.0 (LICENSE), English fast trained data via @tesseract.js-data/eng 1.0.0 (tesseract-ocr/tessdata_fast, Apache 2.0). All processing runs locally.

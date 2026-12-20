@@ -4,7 +4,7 @@ import { encryptVault, decryptVault, validateEnvelope, VaultError, toB64 } from 
 
 export const VAULT_PATH = 'sync/hub-vault.enc.json';
 export const PAYLOAD_VERSION = 1;
-export const SECTIONS = { finance: ['accounts', 'transactions', 'budgets', 'rules', 'loans', 'watchlist'], career: ['applications', 'events'] };
+export const SECTIONS = { finance: ['accounts', 'transactions', 'budgets', 'rules', 'loans', 'watchlist', 'receiptActivity'], career: ['applications', 'events', 'profile', 'answerMemory', 'siteAccounts'] };
 const TOMBSTONE_KEEP_MS = 365 * 24 * 3600 * 1000;
 const REPO_RE = /^(?!\.{1,2}\/)(?!.*\/\.{1,2}$)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -162,7 +162,24 @@ export async function sendToInbox({ repo, token, kind, envelope, id = crypto.ran
   const blob = await post('blobs', { content: JSON.stringify(envelope), encoding: 'utf-8' });
   const tree = await post('trees', { tree: [{ path: 'item.enc.json', mode: '100644', type: 'blob', sha: blob.sha }] });
   const commit = await post('commits', { message: 'inbox', tree: tree.sha, parents: [] });
-  await post('refs', { ref: `refs/heads/inbox/${kind}-${id}`, sha: commit.sha });
+  const ref = 'refs/heads/inbox/'+kind+'-'+id;
+  let sent;
+  try { sent = await post('refs', {ref, sha:commit.sha}); }
+  catch(error){
+    // A lost response may leave our UUID in the inbox. Verify the exact encrypted blob.
+    if(error.status!==422)throw error;
+    const get=async route=>{
+      const response=await fetchImpl(base+'/repos/'+repo+'/git/'+route,{cache:'no-store',headers:{Authorization:'Bearer '+token}});
+      if(!response.ok)throw error;
+      return response.json();
+    };
+    const prior=await get('ref/'+ref.slice(5));
+    const existing=await get('commits/'+prior.object.sha);
+    if(existing.tree.sha!==tree.sha)throw error;
+    return;
+  }
+  if (kind!=='loc' && (sent?.ref!==ref || sent?.object?.sha!==commit.sha))
+    throw new SyncError('unconfirmed','Inbox delivery unconfirmed. The phone will retry.');
 }
 
 // ───────── record helpers used by the UI ─────────

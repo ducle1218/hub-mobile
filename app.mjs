@@ -1,5 +1,6 @@
 // Personal Hub mobile PWA. All data is decrypted in memory only; IndexedDB holds the encrypted cache,
 // the pairing config (repo + token) and a few non-sensitive flags. Nothing is ever sent anywhere but GitHub, as ciphertext.
+import {activity,scanTicket} from './ticket.mjs';
 import { encryptVault, decryptVault, VaultError, toB64 } from './crypto.mjs';
 import { createMusic } from './music.mjs';
 import * as bio from './biometric.mjs';
@@ -64,7 +65,7 @@ function finance() {
   const income = inMonth.filter(x => x.amountCents > 0).reduce((s, x) => s + x.amountCents, 0);
   const rate = income > 0 ? (income - spend) / income : null;
   const names = new Map(accounts.map(x => [x.id, x.name]));
-  const recent = [...txs].sort((x, y) => (y.date > x.date ? 1 : y.date < x.date ? -1 : String(y.createdAt).localeCompare(String(x.createdAt))));
+  const recent = [...txs,...activity(txs,S.P.finance.receiptActivity,localTickets)].sort((x, y) => (y.date > x.date ? 1 : y.date < x.date ? -1 : String(y.createdAt).localeCompare(String(x.createdAt))));
   const spentBy = new Map();
   for (const x of inMonth) if (x.amountCents < 0) spentBy.set(String(x.category || '').toLowerCase(), (spentBy.get(String(x.category || '').toLowerCase()) || 0) - x.amountCents);
   const budgets = live(b).filter(x => x.month === month).map(x => ({ ...x, spent: spentBy.get(String(x.category).toLowerCase()) || 0 }));
@@ -99,6 +100,7 @@ function commit() {
 
 // ───────────── sync ─────────────
 async function sync({ manual = false } = {}) {
+  void flushBox();
   if (S.syncing || !S.cfg || !S.pass || !S.P) return;
   if (!S.cfg.token) { if (manual) toast('No token on this phone. Pair again.'); return; }
   if (!navigator.onLine) { if (manual) toast('Offline. Your edits are saved and will sync later.'); render(); return; }
@@ -165,7 +167,7 @@ async function unlockWith(pass, viaBio = false) {
       const r = await syncVault({ local: ensureShape(null), passphrase: pass, client: createGitHubClient({ repo: S.cfg.repo, token: S.cfg.token }), deviceId: S.cfg.deviceId, allowCreate: false });
       S.P = ensureShape(r.payload);
     }
-    S.pass = pass; render(); sync(); locOpen();
+    S.pass = pass; await readBox(S.cfg).catch(()=>toast('Outbox unavailable. Try again from Sync.')); render(); sync(); locOpen();
   } catch (error) {
     S.P = null;
     if (viaBio && error instanceof VaultError) { await kv.del('bio'); S.bio = null; return fail('The saved Face ID passphrase no longer matches the vault. Type the passphrase, then turn Face ID on again.'); }
@@ -282,6 +284,7 @@ function txRows(list, f, { byDay = true } = {}) {
   return list.map(t => {
     const name = prettyMerchant(t.merchant), head = byDay && t.date !== last ? `<h3 class="day">${esc(niceDay(t.date))}</h3>` : '';
     last = t.date;
+    if(t.estimate)return `${head}<div class="item"><span class="avatar a3">≈</span><span class="t">${esc(name)}</span><span class="v">${t.amountCents==null?'Needs review':'≈ −'+money(Math.abs(t.amountCents))}</span><span class="s">${esc(t.category)}</span></div>`;
     return `${head}<button class="item" data-act="editTx" data-id="${esc(t.id)}"><span class="avatar a${(name.charCodeAt(0) || 0) % 6}">${esc(name[0] || '?')}</span>
       <span class="t">${esc(name)}</span><span class="v ${t.amountCents > 0 ? 'up' : ''}">${t.amountCents < 0 ? '−' : '+'}${money(Math.abs(t.amountCents))}</span>
       <span class="s">${esc(byDay ? t.category || 'Uncategorized' : `${niceDay(t.date)} · ${t.category || 'Uncategorized'}`)}</span></button>`;
@@ -333,7 +336,7 @@ function tabSync() {
   const m = S.meta;
   return `<section class="card"><h2>Photos</h2><div class="pad form"><p class="muted">Choose any number of photos and videos (videos up to ${MAX_VIDEO_MB} MB each). Keep the app open until uploads finish.</p>
       <div class="btns"><button class="btn primary" type="button" data-act="photo" ${uploading ? 'disabled' : ''}>Send photos &amp; videos to PC</button>
-      <button class="btn" data-act="retryPhotos" ${uploading || !failedPhotos.length ? 'hidden' : ''}>Retry failed photos</button></div>
+      <button class="btn" data-act="retryPhotos" ${uploading || !queuedCount ? 'hidden' : ''}>Retry queued uploads</button></div>
       <p class="muted" role="status" id="photoStatus">${esc(photoStatus)}</p></div></section>
       <section class="card"><h2>Location for my PC</h2><div class="pad form"><p class="muted">Sends your location to your PC, encrypted, when you open this app or tap to pay. It never goes anywhere else. It is not live tracking, and a powered-off phone cannot report. For a lost phone use Apple Find My.</p>
       <button class="btn ${S.locOn ? 'danger' : 'primary'}" data-act="${S.locOn ? 'locOff' : 'locOn'}">${S.locOn ? 'Turn off and delete queued locations' : 'Turn on location sharing'}</button>
@@ -459,7 +462,7 @@ async function scanQr() {
 }
 
 // ───────────── photos for the PC ─────────────
-// The phone only takes the picture. It is encrypted here; the PC reads receipts and saves other photos as PNG.
+// Queue encrypted originals before attempting OCR or network transfer.
 let sendingUntil = 0;
 let uploading = false;
 // GitHub blobs max out at 100 MB; the encrypted envelope is ~1.8x the video size (base64 twice).
@@ -471,7 +474,7 @@ async function prepareVideo(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   return { video: toB64(bytes), ext: videoExt(file), mime: file.type || 'video/mp4' };
 }
-let failedPhotos = [];
+
 let photoStatus = '';
 
 function showTransfer(message) {
@@ -481,7 +484,7 @@ function showTransfer(message) {
   const picker = document.querySelector('[data-act="photo"]');
   const retry = document.querySelector('[data-act="retryPhotos"]');
   if (picker) picker.disabled = uploading;
-  if (retry) retry.hidden = uploading || !failedPhotos.length;
+  if (retry) retry.hidden = uploading || !queuedCount;
 }
 
 async function prepareImage(file, kind) {
@@ -502,47 +505,110 @@ async function prepareImage(file, kind) {
   }
 }
 
-async function uploadImages(kind, items) {
-  if (uploading) return toast('A transfer is already running.');
-  if (!S.cfg?.token || !S.pass) return toast('Unlock and pair this phone to send photos.');
-  const cfg = S.cfg;
-  uploading = true;
-  sendingUntil = Infinity;
-  let sent = 0;
-  let problem = '';
-  try {
-    // Decode one full-size image at a time to limit mobile Safari memory use.
-    for (const [index, item] of items.entries()) {
-      if (S.cfg !== cfg || !S.pass || !cfg.token) return;
-      if (kind === 'photo') showTransfer(`Uploading ${index + 1} of ${items.length}…`);
-      else toast('Encrypting and sending…');
-      try {
-        const movie = kind === 'photo' && isVideo(item.file);
-        const itemKind = movie ? 'video' : kind;
-        const media = movie ? await prepareVideo(item.file) : { image: await prepareImage(item.file, kind) };
-        if (S.cfg !== cfg || !S.pass || !cfg.token) return;
-        const envelope = await encryptVault({ kind: itemKind, ...media, takenAt: item.takenAt }, S.pass, { deviceId: cfg.deviceId });
-        if (S.cfg !== cfg || !S.pass || !cfg.token) return;
-        await sendToInbox({ repo: cfg.repo, token: cfg.token, kind: itemKind, envelope, id: item.id });
-        sent++; logLine(true, `Sent ${itemKind === 'receipt' ? 'receipt' : itemKind} to PC (${index + 1} of ${items.length})`); persist();
-      } catch (error) {
-        problem = error.code === 'network' || !navigator.onLine ? 'Offline. Try again later.' : error.message || 'Could not send';
-        logLine(false, `Could not send ${kind === 'receipt' ? 'receipt' : 'photo or video'}: ${problem}`); persist();
-        if (kind === 'photo' && S.cfg === cfg && S.pass && !/limit is/.test(problem)) failedPhotos.push(item);
-      }
+// Encrypted outbox. Keep one record per photo so retries never load a whole album.
+const boxKey = cfg => 'outbox/'+cfg.deviceId+'/';
+const outKeys = async cfg => (await kvTx('readonly',s=>s.getAllKeys())).filter(k=>String(k).startsWith(boxKey(cfg)));
+let localTickets=[], queuedCount=0;
+async function readBox(cfg) {
+  const keys=await outKeys(cfg), tickets=[];
+  let count=0;
+  for(const key of keys){
+    if(S.cfg!==cfg || !S.pass) return;
+    const entry=await kv.get(key);
+    if(!entry)continue;
+    if(entry.envelope) count++;
+    if(entry.kind!=='receipt') continue;
+    const id='receipt-'+entry.id;
+    if(!entry.envelope && S.P.finance.receiptActivity.some(x=>x.id===id)){
+      await kv.del(key); continue;
     }
-    if (S.cfg !== cfg || !S.pass) return;
-    if (kind === 'receipt') return toast(problem || 'Sent. Open Finance on your PC.');
-    const result = `Uploaded ${sent} of ${items.length}.`;
-    showTransfer(result + (failedPhotos.length ? ` ${failedPhotos.length} pending retry. ${problem}` : ' Open Photos on your PC after sync.'));
-    toast(result);
-  } finally {
-    uploading = false;
-    sendingUntil = 0;
-    showTransfer(photoStatus);
+    if(entry.summary) {
+      try {
+        tickets.push({...await decryptVault(entry.summary,S.pass),id,
+          stage:entry.envelope?'Receipt · queued on phone':'Receipt · waiting for PC'});
+      } catch { /* Do not let a damaged preview block the rest of the queue. */ }
+    }
   }
+  if(S.cfg!==cfg || !S.pass)return;
+  localTickets=tickets;queuedCount=count;
+  photoStatus=count?count+' queued on phone · automatic retry when online':photoStatus;
+  render();
 }
 
+async function deliver(cfg,key) {
+  const entry=await kv.get(key);
+  if(!entry?.envelope || S.cfg!==cfg || !S.pass || !cfg.token) return;
+  const {kind,id,envelope}=entry;
+  await sendToInbox({repo:cfg.repo,token:cfg.token,kind,id,envelope});
+  if(S.cfg!==cfg)return;
+  if(kind==='receipt')await kv.set(key,{kind,id,summary:entry.summary});
+  else await kv.del(key);
+  logLine(true,'Encrypted '+kind+' delivered to the PC inbox');persist();
+}
+
+async function flushBox(){
+  if(uploading || !S.pass || !S.cfg?.token || !S.P)return;
+  const cfg=S.cfg;
+  if(!queuedCount && !localTickets.length)return;
+  uploading=true;
+  try {
+    if(navigator.onLine) for(const key of await outKeys(cfg)){
+      if(!S.pass || S.cfg!==cfg)break;
+      try {await deliver(cfg,key);} catch(e){if(!navigator.onLine || e.code==='network')break;}
+    }
+    if(S.pass && S.cfg===cfg){
+      if(queuedCount)photoStatus='Delivered to encrypted inbox · PC can collect when online';
+      await readBox(cfg);
+    }
+  } catch(e){toast('Could not read the phone outbox.');}
+  finally{uploading=false;showTransfer(photoStatus);}
+}
+
+async function uploadImages(kind, items) {
+  if(uploading || !S.cfg?.token || !S.pass)return toast('Wait for sync or unlock the phone.');
+  const cfg=S.cfg;
+  uploading=true;sendingUntil=Infinity;
+  let failed=0;
+  try {
+    for(const [i,item] of items.entries()){
+      if(S.cfg!==cfg || !S.pass)return;
+      showTransfer('Saving '+(i+1)+' of '+items.length+' on phone…');
+      try {
+        const movie=kind==='photo' && isVideo(item.file);
+        const type=movie?'video':kind, key=boxKey(cfg)+item.id;
+        const media=movie?await prepareVideo(item.file):{image:await prepareImage(item.file,kind)};
+        const seal=data=>encryptVault(data,S.pass,{deviceId:cfg.deviceId});
+        const payload={kind:type,...media,takenAt:item.takenAt};
+        const entry={id:item.id,kind:type,envelope:await seal(payload)};
+        const summary={date:todayStr(),createdAt:new Date().toISOString()};
+        if(kind==='receipt')entry.summary=await seal(summary);
+        if(S.cfg!==cfg || !S.pass)return;
+        await kv.set(key,entry);
+        if(kind==='receipt'){
+          await readBox(cfg);
+          toast('Reading receipt on this phone…');
+          try {
+            const fields=await scanTicket('data:image/jpeg;base64,'+media.image);
+            if(S.cfg!==cfg || !S.pass)return;
+            const info={...summary,...fields,date:fields.date||summary.date};
+            entry.summary=await seal(info);
+            entry.envelope=await seal({...payload,estimate:info});
+            if(S.cfg===cfg && S.pass) await kv.set(key,entry);
+          } catch { /* The original is durable. Desktop OCR gets another chance. */ }
+          await readBox(cfg);
+        }
+      } catch(e){failed++;toast(e.message||'Could not save image');}
+    }
+  } finally {
+    uploading=false;sendingUntil=0;
+    if(S.cfg===cfg && S.pass){
+      queuedCount+=items.length-failed;
+      await flushBox();
+      if(failed)showTransfer(failed+' could not be saved. Select those files again.');
+      toast(photoStatus);
+    }
+  }
+}
 function sendImage(kind) {
   if (uploading) return toast('A transfer is already running.');
   if (!S.cfg?.token) return toast('No token on this phone. Pair again.');
@@ -625,7 +691,7 @@ const ACTIONS = {
   receipt: () => sendImage('receipt'),
   photo: () => sendImage('photo'),
   unlockBio: () => unlockBio(), bioOn: () => enableBio(), bioOff: () => disableBio(),
-  retryPhotos: () => { if (!uploading && S.cfg?.token && failedPhotos.length) uploadImages('photo', failedPhotos.splice(0)); },
+  retryPhotos: flushBox,
   range: b => { S.range = b.dataset.range; render(); },
   tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
   filter: b => { S.filter = b.dataset.status; render(); },
@@ -633,15 +699,15 @@ const ACTIONS = {
   addTx: () => addTxSheet(), editTx: b => addTxSheet(S.P.finance.transactions.find(t => t.id === b.dataset.id)),
   addApp: () => appSheet(), editApp: b => appSheet(S.P.career.applications.find(a => a.id === b.dataset.id)),
   pickStatus: b => { const f = b.closest('form'); f.status.value = b.dataset.status; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); },
-  lock: () => { music.stop(); failedPhotos = []; photoStatus = ''; S.pass = null; S.P = null; S.error = ''; render(); },
+  lock: () => { music.stop(); localTickets=[]; queuedCount=0; photoStatus = ''; S.pass = null; S.P = null; S.error = ''; render(); },
   clearToken: async () => { if (!confirm('Remove the GitHub token from this phone? You will need to pair again to sync.')) return; S.cfg.token = ''; await kv.set('cfg', S.cfg); logLine(true, 'Token cleared from this phone'); render(); persist(); },
-  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.bio = null; S.locOn = false; music.stop(); failedPhotos = []; photoStatus = ''; S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
+  forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.bio = null; S.locOn = false; music.stop(); localTickets=[]; queuedCount=0; photoStatus = ''; S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
 };
 document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b && ACTIONS[b.dataset.act] && (!sheet.contains(b) || b.dataset.act === 'pickStatus')) ACTIONS[b.dataset.act](b); });
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '13';
+export const APP_VERSION = '14';
 async function applyUpdate() {
   try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
   location.reload();
