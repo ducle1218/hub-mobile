@@ -70,13 +70,14 @@ function finance() {
   for (const x of inMonth) if (x.amountCents < 0) spentBy.set(String(x.category || '').toLowerCase(), (spentBy.get(String(x.category || '').toLowerCase()) || 0) - x.amountCents);
   const budgets = live(b).filter(x => x.month === month).map(x => ({ ...x, spent: spentBy.get(String(x.category).toLowerCase()) || 0 }));
   const categories = [...new Set([...live(S.P.finance.rules).map(r => r.category), ...txs.map(x => x.category)].filter(Boolean))].sort();
-  return { accounts, open, balance, netWorth, debt, spend, income, rate, names, recent, budgets, categories, month };
+  return { accounts, open, balance, netWorth, debt, spend, income, rate, names, recent, budgets, categories, month, count:txs.length };
 }
 const pct = r => (r == null ? '—' : `${(r * 100).toFixed(0)}%`);
 
 // ───────────── persistence ─────────────
 let persistLoop = null, again = false;
 function persist() {
+  if(!S.pass||!S.P)return persistLoop;
   again = true;
   persistLoop ??= (async () => {
     try {
@@ -92,9 +93,9 @@ function persist() {
   return persistLoop;
 }
 const logLine = (ok, message) => { S.meta.log = [{ at: new Date().toISOString(), ok, message }, ...S.meta.log].slice(0, 50); };
-let syncTimer = 0;
+let syncTimer = 0, verifiedSha=null;
 function commit() {
-  S.version++; S.meta.dirty = true; render(); persist();
+  verifiedSha=null; S.version++; S.meta.dirty = true; render(); persist();
   clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), 2500);
 }
 
@@ -102,29 +103,50 @@ function commit() {
 async function sync({ manual = false } = {}) {
   void flushBox();
   if (S.syncing || !S.cfg || !S.pass || !S.P) return;
-  if (!S.cfg.token) { if (manual) toast('No token on this phone. Pair again.'); return; }
+  if (!S.cfg.token) { S.meta.lastOk=false;render();if (manual) toast('No token on this phone. Pair again.'); return; }
   if (!navigator.onLine) { if (manual) toast('Offline. Your edits are saved and will sync later.'); render(); return; }
   S.syncing = true; render();
-  const startVersion = S.version;
+  let unchanged=false;
+  const startVersion = S.version, cfg=S.cfg, session=S.meta;
+  const current=()=>S.cfg===cfg && S.meta===session && !!S.pass && !!S.P;
+  const receive=payload=>{
+    if(!current())return;
+    S.P=ensureShape(mergePayloads(S.P,payload,{deviceId:cfg.deviceId}).payload);
+  };
   try {
     const client = createGitHubClient({ repo: S.cfg.repo, token: S.cfg.token });
-    const r = await syncVault({ local: structuredClone(S.P), passphrase: S.pass, client, deviceId: S.cfg.deviceId, allowCreate: false });
-    S.P = ensureShape(mergePayloads(S.P, r.payload, { deviceId: S.cfg.deviceId }).payload); // keep edits made while syncing
+    const r = await syncVault({ local: structuredClone(S.P), passphrase: S.pass, client, deviceId: cfg.deviceId, allowCreate: false,
+      knownSha:manual||S.meta.dirty?null:verifiedSha,
+      onPull:payload=>{if(current()){verifiedSha=null;receive(payload);persist()}} });
+    if(!current())return;
+    if(!r.unchanged)receive(r.payload);
     S.meta.dirty = S.version !== startVersion;
+    verifiedSha=S.meta.dirty?null:r.sha;
     S.meta.lastSyncAt = new Date().toISOString(); S.meta.lastOk = true;
-    logLine(true, r.pushed ? `Synced: pulled ${r.pulled}, pushed ${r.pushedCount}` : r.pulled ? `Pulled ${r.pulled} change(s)` : 'Already up to date');
+    if(r.unchanged){unchanged=true;return;}
+    const total=live(r.payload.finance.transactions).length;
+    logLine(true, (r.pushed ? `Synced: pulled ${r.pulled}, pushed ${r.pushedCount}` : r.pulled ? `Pulled ${r.pulled} change(s)` : 'Already up to date')+' · '+total+' transactions in vault');
     for (const c of r.conflicts.slice(0, 8)) logLine(true, `Conflict on ${c.kind} ${String(c.id).slice(0, 8)}: kept the newest edit (${c.winner})`);
     for (const n of r.notes) logLine(true, n);
-    if (manual) toast('Synced');
+    if (manual) toast('Synced · '+total+' transactions in vault');
     if (S.meta.dirty) { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), 1500); }
   } catch (error) {
+    if(!current())return;
     S.meta.lastOk = false; logLine(false, error.message || 'Sync failed');
+    if(error.code==='network'||error.code==='conflict'){
+      clearTimeout(syncTimer);
+      syncTimer=setTimeout(()=>{if(current()&&document.visibilityState==='visible')sync()},30000);
+    }
     if (manual || error.code !== 'network') toast(error.message || 'Sync failed');
-  } finally { S.syncing = false; render(); persist(); }
+  } finally { S.syncing = false; render(); if(current()&&!unchanged)persist(); }
 }
 window.addEventListener('online', () => sync());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { sync(); locOpen(); } });
-setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 5 * 60_000);
+setInterval(() => {
+  if(document.visibilityState!=='visible'||!S.pass)return;
+  const elapsed=Date.now()-(Date.parse(S.meta.lastSyncAt)||0);
+  if(S.meta.dirty||elapsed>=(S.tab==='finance'?55000:295000))sync();
+},60000);
 
 // ───────────── pairing / unlock ─────────────
 const b64urlToText = s => { const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)); return new TextDecoder().decode(Uint8Array.from(b, c => c.charCodeAt(0))); };
@@ -145,6 +167,7 @@ async function connect(form) {
   return connectWith(pairing, pass);
 }
 async function connectWith(pairing, pass) {
+  verifiedSha=null;txQuery='';txLimit=40;
   if (pairing) { const { pass: _p, ...rest } = pairing; pairing = rest; }
   if (!pairing) return fail('That setup code is not valid. Copy it again from Personal Hub → Settings.');
   if (pass.length < 8) return fail('Enter the vault passphrase (at least 8 characters).');
@@ -279,6 +302,16 @@ function wireChart() {
   for (const type of ['pointerup', 'pointerleave', 'pointercancel']) svg.addEventListener(type, reset);
 }
 
+let txQuery='', txLimit=40;
+const txNumber=t=>'#'+String(t.id).slice(0,8).toUpperCase();
+function historyView(f){
+  const q=txQuery.trim().toLowerCase();
+  const rows=q?f.recent.filter(t=>[t.merchant,prettyMerchant(t.merchant),t.category,t.date,f.names.get(t.accountId),
+    t.estimate?'':txNumber(t),t.amountCents==null?'':money(Math.abs(t.amountCents))].join(' ').toLowerCase().includes(q)):f.recent;
+  return '<p class="muted mono" role="status">Showing '+Math.min(rows.length,txLimit)+' of '+rows.length+'</p>'+
+    (rows.length?txRows(rows.slice(0,txLimit),f):'<p class="empty">'+(q?'No matching activity.':'No activity yet.')+'</p>')+
+    (rows.length>txLimit?'<button class="btn" data-act="moreTx">Show '+Math.min(rows.length-txLimit,40)+' older</button>':'');
+}
 function txRows(list, f, { byDay = true } = {}) {
   let last = '';
   return list.map(t => {
@@ -287,7 +320,7 @@ function txRows(list, f, { byDay = true } = {}) {
     if(t.estimate)return `${head}<div class="item"><span class="avatar a3">≈</span><span class="t">${esc(name)}</span><span class="v">${t.amountCents==null?'Needs review':'≈ −'+money(Math.abs(t.amountCents))}</span><span class="s">${esc(t.category)}</span></div>`;
     return `${head}<button class="item" data-act="editTx" data-id="${esc(t.id)}"><span class="avatar a${(name.charCodeAt(0) || 0) % 6}">${esc(name[0] || '?')}</span>
       <span class="t">${esc(name)}</span><span class="v ${t.amountCents > 0 ? 'up' : ''}">${t.amountCents < 0 ? '−' : '+'}${money(Math.abs(t.amountCents))}</span>
-      <span class="s">${esc(byDay ? t.category || 'Uncategorized' : `${niceDay(t.date)} · ${t.category || 'Uncategorized'}`)}</span></button>`;
+      <span class="s">${esc(byDay ? txNumber(t)+' · '+(t.category || 'Uncategorized') : `${niceDay(t.date)} · ${t.category || 'Uncategorized'}`)}</span></button>`;
   }).join('') || '<div class="empty">No transactions yet.</div>';
 }
 function accountsBlock(f) {
@@ -316,7 +349,10 @@ function tabFinance() {
   return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` · ${pct(f.rate)} saved`}</p>${monthBars(f)}</section>
     ${f.budgets.length ? `<section class="block"><h2>Budgets</h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('')}</section>` : ''}
     <div class="btns"><button class="btn" type="button" data-act="receipt">Scan receipt</button></div>
-    <section class="block"><h2>Activity</h2>${txRows(f.recent.slice(0, 60), f)}</section>
+    <section class="block"><h2>Activity <span>${f.count} transactions</span></h2>
+      <p class="muted">${!S.cfg.token?'Pair again to resume sync':S.syncing?'Checking vault…':!navigator.onLine?'Offline · saved activity':S.meta.lastOk===false?'Refresh failed · tap Sync to retry':S.meta.dirty?'Changes waiting to sync':S.meta.lastSyncAt?'Vault checked '+esc(ago(S.meta.lastSyncAt)):'Waiting for first sync'}</p>
+      <input id="txSearch" type="search" aria-label="Search all activity" placeholder="Merchant, amount, date or #ID" value="${esc(txQuery)}" autocomplete="off" autocapitalize="off">
+      <div id="txHistory">${historyView(f)}</div></section>
     <button class="fab" data-act="addTx" aria-label="Add transaction">+</button>`;
 }
 function careerList() {
@@ -346,7 +382,7 @@ function tabSync() {
       <button class="btn ${S.bio ? 'danger' : 'primary'}" data-act="${S.bio ? 'bioOff' : 'bioOn'}">${S.bio ? 'Turn off Face ID unlock' : 'Turn on Face ID unlock'}</button></div></section>` : ''}
       <section class="card"><h2>Sync <span class="mono">${esc(S.cfg.repo)}</span></h2><div class="pad form">
       <p class="mono">${S.syncing ? 'Syncing…' : m.lastSyncAt ? `Last synced ${esc(new Date(m.lastSyncAt).toLocaleString())}` : 'Not synced yet'}</p>
-      <p class="${m.dirty ? 'warn' : 'muted'}">${m.dirty ? 'Edits saved on this phone, waiting to sync.' : 'Everything is in sync.'}${navigator.onLine ? '' : ' You are offline.'}</p>
+      <p class="${m.dirty || m.lastOk===false ? 'warn' : 'muted'}">${live(S.P.finance.transactions).length} transactions on phone · ${m.lastOk===false ? 'Last sync failed. See the log below.' : m.dirty ? 'Edits waiting to sync.' : 'No pending phone edits.'}${navigator.onLine ? '' : ' You are offline.'}</p>
       <div class="btns"><button class="btn primary" data-act="sync" data-manual="1" ${S.syncing ? 'disabled' : ''}>Sync now</button>
       <div class="btns two"><button class="btn" data-act="lock">Lock vault</button><button class="btn danger" data-act="clearToken">Clear token</button></div></div>
       <p class="muted">App version ${APP_VERSION} · Device <span class="mono">${esc(S.cfg.deviceId)}</span>${S.cfg.token ? '' : ' · <span class="warn">no token saved</span>'}</p></div></section>
@@ -364,7 +400,7 @@ function render() {
     <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[t]}</span></button>`).join('')}</nav></div>`;
   wireChart();
   document.body.classList.toggle('on-music', S.tab === 'music');
-  if (active === 'careerSearch') { const el = $('#careerSearch'); el.focus(); el.setSelectionRange(caret, caret); }
+  if (active === 'careerSearch'||active==='txSearch') { const el = document.getElementById(active); if(el){el.focus({preventScroll:true}); el.setSelectionRange(caret, caret);} }
 }
 
 // ───────────── sheets ─────────────
@@ -693,13 +729,16 @@ const ACTIONS = {
   unlockBio: () => unlockBio(), bioOn: () => enableBio(), bioOff: () => disableBio(),
   retryPhotos: flushBox,
   range: b => { S.range = b.dataset.range; render(); },
-  tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0); },
+  tab: b => { S.tab = b.dataset.tab; render(); window.scrollTo(0, 0);
+    if(S.tab==='finance')sync();
+  },
+  moreTx:()=>{txLimit+=40;$('#txHistory').innerHTML=historyView(finance())},
   filter: b => { S.filter = b.dataset.status; render(); },
   sync: b => sync({ manual: true }),
   addTx: () => addTxSheet(), editTx: b => addTxSheet(S.P.finance.transactions.find(t => t.id === b.dataset.id)),
   addApp: () => appSheet(), editApp: b => appSheet(S.P.career.applications.find(a => a.id === b.dataset.id)),
   pickStatus: b => { const f = b.closest('form'); f.status.value = b.dataset.status; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); },
-  lock: () => { music.stop(); localTickets=[]; queuedCount=0; photoStatus = ''; S.pass = null; S.P = null; S.error = ''; render(); },
+  lock: () => { verifiedSha=null;txQuery='';txLimit=40;music.stop(); localTickets=[]; queuedCount=0; photoStatus = ''; S.pass = null; S.P = null; S.error = ''; render(); },
   clearToken: async () => { if (!confirm('Remove the GitHub token from this phone? You will need to pair again to sync.')) return; S.cfg.token = ''; await kv.set('cfg', S.cfg); logLine(true, 'Token cleared from this phone'); render(); persist(); },
   forget: async () => { if (!confirm('Erase everything stored on this phone for Personal Hub? Your encrypted vault on GitHub is not touched.')) return; await kv.clear(); S.bio = null; S.locOn = false; music.stop(); localTickets=[]; queuedCount=0; photoStatus = ''; S.cfg = null; S.pass = null; S.P = null; S.meta = { lastSyncAt: null, lastOk: null, dirty: false, log: [], lastAccount: null }; render(); }
 };
@@ -707,9 +746,15 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 document.addEventListener('input', e => { if (e.target.id === 'careerSearch') { S.q = e.target.value; $('#careerList').innerHTML = careerList(); } });
 
 // ───────────── app updates ─────────────
-export const APP_VERSION = '14';
+document.addEventListener('input',e=>{
+  if(e.target.id!=='txSearch')return;
+  txQuery=e.target.value;txLimit=40;
+  $('#txHistory').innerHTML=historyView(finance());
+});
+export const APP_VERSION = '15';
 async function applyUpdate() {
-  try { for (const key of await caches.keys()) await caches.delete(key); await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { /* reload anyway */ }
+  await persistLoop;
+  try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { if(!navigator.onLine)return; }
   location.reload();
 }
 // Updates install themselves: at once on the lock screen, otherwise when you come back to the app after being away.
@@ -723,7 +768,7 @@ async function offerUpdate(version, away) {
   await persistLoop;
   const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement.value;
   const gateFilled = document.querySelector('#gateForm [name=pass]')?.value || document.querySelector('#gateForm [name=code]')?.value;
-  const free = !S.pairing && !sheet.open && !document.querySelector('.scanner') && !typing && !gateFilled && !S.syncing && Date.now() > sendingUntil && !music.playing();
+  const free = !S.pairing && !sheet.open && !document.querySelector('.scanner') && !typing && !gateFilled && !S.syncing && !S.meta.dirty && !uploading && Date.now() > sendingUntil && !music.playing();
   let tried = true;
   try { tried = sessionStorage.getItem('hub-update') === version; if (free && !tried && (!S.pass || away)) { sessionStorage.setItem('hub-update', version); return applyUpdate(); } } catch { /* no storage: just offer */ }
   if (document.querySelector('.update')) return;
@@ -738,7 +783,7 @@ async function checkForUpdate(away = false) {
     const response = await fetch(`version.json?t=${Date.now()}`, { cache: 'no-store' });
     if (!response.ok) return;
     const version = String((await response.json()).version);
-    if (version !== APP_VERSION) await offerUpdate(version, away);
+    if (Number(version)>Number(APP_VERSION)) await offerUpdate(version, away);
   } catch { /* offline */ }
 }
 document.addEventListener('visibilitychange', () => {

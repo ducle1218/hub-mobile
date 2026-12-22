@@ -67,14 +67,26 @@ function b64ToText(b64) {
   return utf8.dec(bytes);
 }
 
+function strictEnvelope(e){
+  validateEnvelope(e)
+  if(typeof e.deviceId!=='string'||!/^(?:unknown|(?:ios|pc)(?:-[a-f0-9]{1,8})?)$/.test(e.deviceId)||
+        typeof e.updatedAt!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(e.updatedAt)||!Number.isFinite(Date.parse(e.updatedAt))||Object.keys(e).some(k=>!['version','alg','kdf','iter','salt','iv','ciphertext','updatedAt','deviceId'].includes(k)))throw new Error('Unexpected metadata')
+}
+async function privateDestination(repo,token,base,fetchImpl){
+  if(base!=='https://api.github.com'||repo.toLowerCase()!=='ducle1218/storage'||!token)throw new SyncError('private-required','Unapproved destination.')
+  const response=await fetchImpl(base+'/repos/'+repo,{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json'},redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000)})
+  const info=response.status===200?await response.json():null
+  if(info?.id!==1482999825||info.private!==true||info.visibility!=='private'||info.full_name?.toLowerCase()!==repo.toLowerCase())throw new SyncError('private-required','Cannot verify the private storage repository. Upload paused.')
+}
 export function createGitHubClient({ repo, token, branch, path = VAULT_PATH, fetchImpl = (...a) => fetch(...a), base = 'https://api.github.com' }) {
   if (!REPO_RE.test(String(repo || ''))) throw new SyncError('bad-repo', 'Repository must look like owner/name');
   if (!token) throw new SyncError('no-token', 'No GitHub token on this phone');
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+  if(base!=='https://api.github.com'||path!==VAULT_PATH)throw new SyncError('bad-host','Unapproved destination.')
   const filePath = path.split('/').map(encodeURIComponent).join('/');
   const contentsUrl = withRef => `${base}/repos/${repo}/contents/${filePath}${withRef && branch ? `?ref=${encodeURIComponent(branch)}` : ''}`;
   async function call(url, init = {}) {
-    try { return await fetchImpl(url, { ...init, headers: { ...headers, ...(init.headers || {}) }, cache: 'no-store' }); }
+    try { return await fetchImpl(url, { signal:AbortSignal.timeout(45000), ...init, headers: { ...headers, ...(init.headers || {}) }, redirect:'error', cache: 'no-store' }); }
     catch { throw new SyncError('network', 'No connection to GitHub. Your edits are saved and will sync when you are back online.'); }
   }
   async function fail(response, doing) {
@@ -84,7 +96,7 @@ export function createGitHubClient({ repo, token, branch, path = VAULT_PATH, fet
     throw new SyncError('github', `GitHub ${doing} failed (HTTP ${response.status})${detail ? `: ${detail}` : ''}`, response.status);
   }
   return {
-    async getFile() {
+    async getFile(knownSha) {
       const response = await call(contentsUrl(true));
       if (response.status === 404) {
         const repoCheck = await call(`${base}/repos/${repo}`);
@@ -95,6 +107,7 @@ export function createGitHubClient({ repo, token, branch, path = VAULT_PATH, fet
       if (!response.ok) await fail(response, 'reading the vault');
       const meta = await response.json();
       if (Array.isArray(meta) || meta.type !== 'file') throw new SyncError('github', 'Vault path is not a file');
+      if(knownSha && meta.sha===knownSha)return {sha:meta.sha,unchanged:true};
       let text;
       if (meta.encoding === 'base64' && meta.content) text = b64ToText(meta.content);
       else {
@@ -105,9 +118,10 @@ export function createGitHubClient({ repo, token, branch, path = VAULT_PATH, fet
       return { sha: meta.sha, text };
     },
     async putFile(text, sha, message) {
-      let parsed; try { parsed = JSON.parse(text); validateEnvelope(parsed); } catch { throw new SyncError('plaintext-blocked', 'Refusing to upload data that is not an encrypted vault envelope'); }
+      let parsed; try { parsed = JSON.parse(text); strictEnvelope(parsed); } catch { throw new SyncError('plaintext-blocked', 'Refusing to upload data that is not an encrypted vault envelope'); }
+      await privateDestination(repo,token,base,fetchImpl);
       const response = await call(contentsUrl(false), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, content: toB64(utf8.enc(text)), ...(sha ? { sha } : {}), ...(branch ? { branch } : {}) }) });
+        body: JSON.stringify({ message:'Encrypted vault sync', content: toB64(utf8.enc(JSON.stringify(parsed))), ...(sha ? { sha } : {}), ...(branch ? { branch } : {}) }) });
       if (response.status === 409 || response.status === 422) throw new SyncError('conflict', 'The vault changed on GitHub while syncing', response.status);
       if (!response.ok) await fail(response, 'uploading the vault');
       return { sha: (await response.json()).content?.sha };
@@ -120,11 +134,13 @@ export function createGitHubClient({ repo, token, branch, path = VAULT_PATH, fet
  * Returns { payload, pushed, pulled, conflicts, notes, sha }. Never uploads if the remote cannot be decrypted.
  * allowCreate=false refuses to create a brand-new vault (prevents a typo'd passphrase becoming the vault's key).
  */
-export async function syncVault({ local, passphrase, client, deviceId, allowCreate = true, now = () => new Date().toISOString() }) {
+export async function syncVault({ local, passphrase, client, deviceId, allowCreate = true, now = () => new Date().toISOString(), onPull, knownSha }) {
   const notes = [];
   let current = local;
   for (let attempt = 1; attempt <= 4; attempt++) {
-    const file = await client.getFile();
+    const file = await client.getFile(attempt===1?knownSha:null);
+    if(file?.unchanged && knownSha && file.sha===knownSha)
+      return {payload:local,unchanged:true,sha:file.sha,pushed:false,pulled:0,pushedCount:0,conflicts:[],notes};
     let remote = null;
     if (file) {
       let envelope; try { envelope = JSON.parse(file.text); } catch { throw new SyncError('bad-vault', 'The vault file on GitHub is not valid JSON; not overwriting it'); }
@@ -134,6 +150,8 @@ export async function syncVault({ local, passphrase, client, deviceId, allowCrea
     } else if (!allowCreate) throw new SyncError('no-vault', 'No vault found in the repo yet. In Personal Hub on your PC, open Settings → Phone Sync and press Sync now first.');
     const result = mergePayloads(current, remote, { deviceId });
     current = result.payload;
+    // A phone with pending edits can still receive PC changes if its upload fails.
+    if (remote && result.pulled.length && onPull) await onPull(current);
     if (remote && contentKey(current) === contentKey(remote)) return { payload: current, pushed: false, pulled: result.pulled.length, pushedCount: 0, conflicts: result.conflicts, notes, sha: file.sha };
     const envelope = await encryptVault(current, passphrase, { deviceId, updatedAt: now() });
     try {
@@ -151,10 +169,12 @@ export async function syncVault({ local, passphrase, client, deviceId, allowCrea
 // Each upload gets its own branch with a single parentless commit, so deleting the branch leaves no history.
 export async function sendToInbox({ repo, token, kind, envelope, id = crypto.randomUUID(), fetchImpl = (...a) => fetch(...a), base = 'https://api.github.com' }) {
   if (!REPO_RE.test(String(repo || ''))) throw new SyncError('bad-repo', 'Repository must look like owner/name');
-  try { validateEnvelope(envelope); } catch { throw new SyncError('plaintext-blocked', 'Refusing to upload a photo that is not encrypted'); }
+  try { strictEnvelope(envelope); } catch { throw new SyncError('plaintext-blocked', 'Refusing to upload a photo that is not encrypted'); }
+  if(!['photo','receipt','loc'].includes(kind)||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id))throw new SyncError('bad-inbox','Invalid inbox identifier.')
+  await privateDestination(repo,token,base,fetchImpl)
   const post = async (route, body) => {
     let response;
-    try { response = await fetchImpl(`${base}/repos/${repo}/git/${route}`, { method: 'POST', cache: 'no-store', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+    try { response = await fetchImpl(`${base}/repos/${repo}/git/${route}`, { method: 'POST', redirect:'error', cache: 'no-store', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
     catch { throw new SyncError('network', 'No connection to GitHub'); }
     if (!response.ok) throw new SyncError('github', `GitHub refused the photo (HTTP ${response.status})`, response.status);
     return response.json();
@@ -169,7 +189,7 @@ export async function sendToInbox({ repo, token, kind, envelope, id = crypto.ran
     // A lost response may leave our UUID in the inbox. Verify the exact encrypted blob.
     if(error.status!==422)throw error;
     const get=async route=>{
-      const response=await fetchImpl(base+'/repos/'+repo+'/git/'+route,{cache:'no-store',headers:{Authorization:'Bearer '+token}});
+      const response=await fetchImpl(base+'/repos/'+repo+'/git/'+route,{redirect:'error',cache:'no-store',headers:{Authorization:'Bearer '+token}});
       if(!response.ok)throw error;
       return response.json();
     };
