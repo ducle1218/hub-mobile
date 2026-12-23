@@ -167,7 +167,7 @@ export async function syncVault({ local, passphrase, client, deviceId, allowCrea
 
 // ───────── photos for the PC ─────────
 // Each upload gets its own branch with a single parentless commit, so deleting the branch leaves no history.
-export async function sendToInbox({ repo, token, kind, envelope, id = crypto.randomUUID(), fetchImpl = (...a) => fetch(...a), base = 'https://api.github.com' }) {
+export async function sendToInbox({ repo, token, kind, envelope, id = crypto.randomUUID(), fetchImpl = (...a) => fetch(...a), base = 'https://api.github.com', checkpoint, saveProgress }) {
   if (!REPO_RE.test(String(repo || ''))) throw new SyncError('bad-repo', 'Repository must look like owner/name');
   try { strictEnvelope(envelope); } catch { throw new SyncError('plaintext-blocked', 'Refusing to upload a photo that is not encrypted'); }
   if(!['photo','receipt','loc'].includes(kind)||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id))throw new SyncError('bad-inbox','Invalid inbox identifier.')
@@ -179,8 +179,21 @@ export async function sendToInbox({ repo, token, kind, envelope, id = crypto.ran
     if (!response.ok) throw new SyncError('github', `GitHub refused the photo (HTTP ${response.status})`, response.status);
     return response.json();
   };
-  const blob = await post('blobs', { content: JSON.stringify(envelope), encoding: 'utf-8' });
-  const tree = await post('trees', { tree: [{ path: 'item.enc.json', mode: '100644', type: 'blob', sha: blob.sha }] });
+  // A pending envelope is immutable. Reuse only its own verified blob ID.
+  const resume = checkpoint?.iv===envelope.iv && checkpoint?.repo===repo &&
+    checkpoint?.id===id && /^[a-f0-9]{40}$/.test(checkpoint.sha);
+  const upload = async () => {
+    const blob = await post('blobs', { content: JSON.stringify(envelope), encoding: 'utf-8' });
+    await saveProgress?.({repo,id,iv:envelope.iv,sha:blob.sha});
+    return blob;
+  };
+  const makeTree = blob => post('trees', { tree: [{ path: 'item.enc.json', mode: '100644', type: 'blob', sha: blob.sha }] });
+  let tree;
+  try { tree=await makeTree(resume ? checkpoint : await upload()); }
+  catch(error){
+    if(!resume || ![404,422].includes(error.status))throw error;
+    tree=await makeTree(await upload());
+  }
   const commit = await post('commits', { message: 'inbox', tree: tree.sha, parents: [] });
   const ref = 'refs/heads/inbox/'+kind+'-'+id;
   let sent;

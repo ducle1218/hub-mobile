@@ -562,6 +562,8 @@ async function readBox(cfg) {
   let count=0;
   for(const key of keys){
     if(S.cfg!==cfg || !S.pass) return;
+    // New media keys carry their type so counting a batch doesn't read every image.
+    if(key.startsWith(boxKey(cfg)+'media/')){count++;continue;}
     const entry=await kv.get(key);
     if(!entry)continue;
     if(entry.envelope) count++;
@@ -588,30 +590,64 @@ async function deliver(cfg,key) {
   const entry=await kv.get(key);
   if(!entry?.envelope || S.cfg!==cfg || !S.pass || !cfg.token) return;
   const {kind,id,envelope}=entry;
-  await sendToInbox({repo:cfg.repo,token:cfg.token,kind,id,envelope});
+  const progress='upload-progress/'+cfg.deviceId+'/'+id;
+  const checkpoint=await kv.get(progress);
+  if(S.cfg!==cfg || !S.pass || !cfg.token)return;
+  await sendToInbox({repo:cfg.repo,token:cfg.token,kind,id,envelope,checkpoint,
+    saveProgress: async data=>{
+      if(S.cfg===cfg && S.pass){
+        try {await kv.set(progress,data);} catch { /* The original still supports a full retry. */ }
+      }
+    }});
   if(S.cfg!==cfg)return;
   if(kind==='receipt')await kv.set(key,{kind,id,summary:entry.summary});
   else await kv.del(key);
-  logLine(true,'Encrypted '+kind+' delivered to the PC inbox');persist();
+  try {await kv.del(progress);} catch { /* A stale progress key cannot trigger another upload. */ }
+  if(S.cfg===cfg && S.pass)logLine(true,'Encrypted '+kind+' delivered to the PC inbox');
   return true;
 }
 
+let retryTimer, retryDelay=3000, resumeAfter;
+function retryTransfers(){
+  clearTimeout(retryTimer);
+  if(!queuedCount){retryDelay=3000;return;}
+  if(!navigator.onLine || !S.pass || !S.cfg?.token)return;
+  retryTimer=setTimeout(()=>{if(!document.hidden)void flushBox();},retryDelay);
+  retryDelay=Math.min(60000,retryDelay*2);
+}
+
 async function flushBox(){
-  if(uploading || !S.pass || !S.cfg?.token || !S.P || document.querySelector('.receipt-camera'))return;
+  if(uploading || !S.pass || !S.cfg?.token || !S.P)return;
+  if(document.querySelector('.receipt-camera')){retryTransfers();return;}
   const cfg=S.cfg;
   if(!queuedCount)return;
-  let delivered=0, failure='';
+  let delivered=0, failure='', networkFailures=0;
   uploading=true;
   try {
-    if(navigator.onLine) for(const key of await outKeys(cfg)){
+    const keys=navigator.onLine?await outKeys(cfg):[];
+    // Receipts first. A failed large file must not starve later items.
+    const offset=keys.indexOf(resumeAfter)+1;
+    if(offset)keys.push(...keys.splice(0,offset));
+    resumeAfter=undefined;
+    keys.sort((a,b)=>Number(a.includes('/media/'))-Number(b.includes('/media/')));
+    for(const key of keys){
       if(!S.pass || S.cfg!==cfg)break;
-      try {if(await deliver(cfg,key))delivered++;} catch(e){
+      try {
+        if(await deliver(cfg,key)){
+          delivered++;networkFailures=0;
+          showTransfer(delivered+' of '+queuedCount+' delivered to encrypted inbox');
+        }
+      } catch(e){
         failure=e.status?'GitHub HTTP '+e.status:e.code==='private-required'?'Private destination unverified':e.code==='unconfirmed'?'Delivery unconfirmed':'Connection interrupted';
-        if(!navigator.onLine || e.code==='network')break;
+        if(!navigator.onLine || e.code==='private-required' || [401,403,429].includes(e.status)){
+          retryDelay=60000;break;
+        }
+        // Avoid waiting for an entire album of timeouts during an outage.
+        if(!e.status && ++networkFailures>=2){resumeAfter=key;break;}
       }
     }
     if(S.pass && S.cfg===cfg){
-      if(delivered)photoStatus='Delivered to encrypted inbox · PC can collect when online';
+      if(delivered){photoStatus='Delivered to encrypted inbox · PC can collect when online';persist();}
       await readBox(cfg);
       if(failure && queuedCount){
         photoStatus=queuedCount+' queued on phone · '+failure+' · will retry';
@@ -619,22 +655,27 @@ async function flushBox(){
       }
     }
   } catch(e){toast('Could not read the phone outbox.');}
-  finally{uploading=false;showTransfer(photoStatus);}
+  finally{uploading=false;showTransfer(photoStatus);retryTransfers();}
 }
 
 async function uploadImages(kind, items) {
   if(uploading || !S.cfg?.token || !S.pass)return toast('Wait for sync or unlock the phone.');
   const cfg=S.cfg;
   uploading=true;sendingUntil=Infinity;
-  let failed=0;
+  let failed=0, sent=0, pipeline=Promise.resolve(), interrupted=false;
   try {
     for(const [i,item] of items.entries()){
       if(S.cfg!==cfg || !S.pass)return;
       showTransfer('Saving '+(i+1)+' of '+items.length+' on phone…');
       try {
         const movie=kind==='photo' && isVideo(item.file);
-        const type=movie?'video':kind, key=boxKey(cfg)+item.id;
+        const type=movie?'video':kind, key=boxKey(cfg)+(kind==='receipt'?'':'media/')+item.id;
         const media=movie?await prepareVideo(item.file):{image:await prepareImage(item.file,kind)};
+        if(S.cfg!==cfg || !S.pass)return;
+        // Run the local reader while encrypting and persisting the original.
+        // The upload deadline runs from capture, not after the storage writes.
+        const started=Date.now();
+        const scan=kind==='receipt'?scanTicket('data:image/jpeg;base64,'+media.image).catch(()=>null):null;
         const seal=data=>encryptVault(data,S.pass,{deviceId:cfg.deviceId});
         const payload={kind:type,...media,takenAt:item.takenAt};
         const entry={id:item.id,kind:type,envelope:await seal(payload)};
@@ -642,15 +683,29 @@ async function uploadImages(kind, items) {
         if(kind==='receipt')entry.summary=await seal(summary);
         if(S.cfg!==cfg || !S.pass)return;
         await kv.set(key,entry);
+        if(kind==='photo' && !movie && items.length>1 && navigator.onLine){
+          // Overlap one network write with preparation of the next image.
+          // Hold keys only, and never encode two full-size images at once.
+          pipeline=pipeline.then(async()=>{
+            if(interrupted || S.cfg!==cfg || !S.pass || !navigator.onLine)return;
+            try {
+              if(await deliver(cfg,key)){
+                sent++;
+                showTransfer(sent+' of '+items.length+' delivered to encrypted inbox');
+              }
+            }catch{interrupted=true;} // persisted item is retried by flushBox
+          });
+        }
         if(kind==='receipt'){
           // Keep the original queued even if the OCR worker stalls.
           await readBox(cfg).catch(()=>{});
           showTransfer('Receipt saved on phone · reading total…');
           let deadline;
           try {
-            const fields=await Promise.race([scanTicket('data:image/jpeg;base64,'+media.image),
-              new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('Desktop OCR')),5000)})]);
+            const fields=await Promise.race([scan,
+              new Promise(resolve=>{deadline=setTimeout(()=>resolve(null),Math.max(0,5000-(Date.now()-started)))})]);
             if(S.cfg!==cfg || !S.pass)return;
+            if(!fields)continue;
             const info={...summary,...fields,date:fields.date||summary.date};
             entry.summary=await seal(info);
             entry.envelope=await seal({...payload,estimate:info});
@@ -661,9 +716,11 @@ async function uploadImages(kind, items) {
       } catch(e){failed++;toast(e.message||'Could not save image');}
     }
   } finally {
+    await pipeline;
     uploading=false;sendingUntil=0;
     if(S.cfg===cfg && S.pass){
-      try {await readBox(cfg);} catch {queuedCount+=items.length-failed;}
+      if(sent){persist();photoStatus=sent+' delivered to encrypted inbox';}
+      try {await readBox(cfg);} catch {queuedCount+=items.length-failed-sent;}
       await flushBox();
       if(failed)showTransfer(failed+' could not be saved. Select those files again.');
       toast(photoStatus);
@@ -779,7 +836,7 @@ document.addEventListener('input',e=>{
   txQuery=e.target.value;txLimit=40;
   $('#txHistory').innerHTML=historyView(finance());
 });
-export const APP_VERSION = '17';
+export const APP_VERSION = '18';
 async function applyUpdate() {
   await persistLoop;
   try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { if(!navigator.onLine)return; }
