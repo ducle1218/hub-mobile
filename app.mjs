@@ -146,6 +146,7 @@ setInterval(() => {
   if(document.visibilityState!=='visible'||!S.pass)return;
   const elapsed=Date.now()-(Date.parse(S.meta.lastSyncAt)||0);
   if(S.meta.dirty||elapsed>=(S.tab==='finance'?55000:295000))sync();
+  else if(queuedCount) void flushBox();
 },60000);
 
 // ───────────── pairing / unlock ─────────────
@@ -348,7 +349,8 @@ function tabFinance() {
   const f = finance();
   return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` · ${pct(f.rate)} saved`}</p>${monthBars(f)}</section>
     ${f.budgets.length ? `<section class="block"><h2>Budgets</h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('')}</section>` : ''}
-    <div class="btns"><button class="btn" type="button" data-act="receipt">Scan receipt</button></div>
+    <div class="btns"><button class="btn" type="button" data-act="receipt">Scan receipt</button><button class="btn" data-act="retryPhotos" ${uploading || !queuedCount ? "hidden" : ""}>Retry queued uploads</button></div>
+    <p class="muted" role="status" id="photoStatus">${esc(photoStatus)}</p>
     <section class="block"><h2>Activity <span>${f.count} transactions</span></h2>
       <p class="muted">${!S.cfg.token?'Pair again to resume sync':S.syncing?'Checking vault…':!navigator.onLine?'Offline · saved activity':S.meta.lastOk===false?'Refresh failed · tap Sync to retry':S.meta.dirty?'Changes waiting to sync':S.meta.lastSyncAt?'Vault checked '+esc(ago(S.meta.lastSyncAt)):'Waiting for first sync'}</p>
       <input id="txSearch" type="search" aria-label="Search all activity" placeholder="Merchant, amount, date or #ID" value="${esc(txQuery)}" autocomplete="off" autocapitalize="off">
@@ -524,9 +526,17 @@ function showTransfer(message) {
 }
 
 async function prepareImage(file, kind) {
-  const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  let bitmap, url;
   const canvas = document.createElement('canvas');
   try {
+    try {bitmap=await createImageBitmap(file, { imageOrientation: 'from-image' });}
+    catch {
+      // Some phone photo formats are supported by the image element only.
+      bitmap=new Image();
+      url=URL.createObjectURL(file);
+      bitmap.src=url;
+      await bitmap.decode();
+    }
     const [side, quality] = kind === 'receipt' ? [2400, .75] : [4032, .92];
     const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));
@@ -536,7 +546,8 @@ async function prepareImage(file, kind) {
     if (!image) throw new Error('Could not encode photo');
     return image;
   } finally {
-    bitmap.close();
+    bitmap?.close?.();
+    if(url)URL.revokeObjectURL(url);
     canvas.width = canvas.height = 0;
   }
 }
@@ -567,7 +578,8 @@ async function readBox(cfg) {
   }
   if(S.cfg!==cfg || !S.pass)return;
   localTickets=tickets;queuedCount=count;
-  photoStatus=count?count+' queued on phone · automatic retry when online':photoStatus;
+  if(count)photoStatus=count+' queued on phone · automatic retry when online';
+  else if(tickets.length)photoStatus='Receipt delivered to encrypted inbox · waiting for PC';
   render();
 }
 
@@ -580,21 +592,30 @@ async function deliver(cfg,key) {
   if(kind==='receipt')await kv.set(key,{kind,id,summary:entry.summary});
   else await kv.del(key);
   logLine(true,'Encrypted '+kind+' delivered to the PC inbox');persist();
+  return true;
 }
 
 async function flushBox(){
   if(uploading || !S.pass || !S.cfg?.token || !S.P)return;
   const cfg=S.cfg;
-  if(!queuedCount && !localTickets.length)return;
+  if(!queuedCount)return;
+  let delivered=0, failure='';
   uploading=true;
   try {
     if(navigator.onLine) for(const key of await outKeys(cfg)){
       if(!S.pass || S.cfg!==cfg)break;
-      try {await deliver(cfg,key);} catch(e){if(!navigator.onLine || e.code==='network')break;}
+      try {if(await deliver(cfg,key))delivered++;} catch(e){
+        failure=e.status?'GitHub HTTP '+e.status:e.code==='private-required'?'Private destination unverified':e.code==='unconfirmed'?'Delivery unconfirmed':'Connection interrupted';
+        if(!navigator.onLine || e.code==='network')break;
+      }
     }
     if(S.pass && S.cfg===cfg){
-      if(queuedCount)photoStatus='Delivered to encrypted inbox · PC can collect when online';
+      if(delivered)photoStatus='Delivered to encrypted inbox · PC can collect when online';
       await readBox(cfg);
+      if(failure && queuedCount){
+        photoStatus=queuedCount+' queued on phone · '+failure+' · will retry';
+        if(S.meta.log[0]?.message!==photoStatus){logLine(false,photoStatus);persist();}
+      }
     }
   } catch(e){toast('Could not read the phone outbox.');}
   finally{uploading=false;showTransfer(photoStatus);}
@@ -621,24 +642,27 @@ async function uploadImages(kind, items) {
         if(S.cfg!==cfg || !S.pass)return;
         await kv.set(key,entry);
         if(kind==='receipt'){
-          await readBox(cfg);
-          toast('Reading receipt on this phone…');
+          // Keep the original queued even if the OCR worker stalls.
+          await readBox(cfg).catch(()=>{});
+          showTransfer('Receipt saved on phone · reading total…');
+          let deadline;
           try {
-            const fields=await scanTicket('data:image/jpeg;base64,'+media.image);
+            const fields=await Promise.race([scanTicket('data:image/jpeg;base64,'+media.image),
+              new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('Desktop OCR')),5000)})]);
             if(S.cfg!==cfg || !S.pass)return;
             const info={...summary,...fields,date:fields.date||summary.date};
             entry.summary=await seal(info);
             entry.envelope=await seal({...payload,estimate:info});
             if(S.cfg===cfg && S.pass) await kv.set(key,entry);
           } catch { /* The original is durable. Desktop OCR gets another chance. */ }
-          await readBox(cfg);
+          finally {clearTimeout(deadline);}
         }
       } catch(e){failed++;toast(e.message||'Could not save image');}
     }
   } finally {
     uploading=false;sendingUntil=0;
     if(S.cfg===cfg && S.pass){
-      queuedCount+=items.length-failed;
+      try {await readBox(cfg);} catch {queuedCount+=items.length-failed;}
       await flushBox();
       if(failed)showTransfer(failed+' could not be saved. Select those files again.');
       toast(photoStatus);
@@ -751,7 +775,7 @@ document.addEventListener('input',e=>{
   txQuery=e.target.value;txLimit=40;
   $('#txHistory').innerHTML=historyView(finance());
 });
-export const APP_VERSION = '15';
+export const APP_VERSION = '16';
 async function applyUpdate() {
   await persistLoop;
   try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { if(!navigator.onLine)return; }

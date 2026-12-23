@@ -174,7 +174,7 @@ export async function sendToInbox({ repo, token, kind, envelope, id = crypto.ran
   await privateDestination(repo,token,base,fetchImpl)
   const post = async (route, body) => {
     let response;
-    try { response = await fetchImpl(`${base}/repos/${repo}/git/${route}`, { method: 'POST', redirect:'error', cache: 'no-store', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+    try { response = await fetchImpl(`${base}/repos/${repo}/git/${route}`, { method: 'POST', signal:AbortSignal.timeout(route==='blobs' && kind==='video'?600000:60000), redirect:'error', cache: 'no-store', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
     catch { throw new SyncError('network', 'No connection to GitHub'); }
     if (!response.ok) throw new SyncError('github', `GitHub refused the photo (HTTP ${response.status})`, response.status);
     return response.json();
@@ -189,7 +189,7 @@ export async function sendToInbox({ repo, token, kind, envelope, id = crypto.ran
     // A lost response may leave our UUID in the inbox. Verify the exact encrypted blob.
     if(error.status!==422)throw error;
     const get=async route=>{
-      const response=await fetchImpl(base+'/repos/'+repo+'/git/'+route,{redirect:'error',cache:'no-store',headers:{Authorization:'Bearer '+token}});
+      const response=await fetchImpl(base+'/repos/'+repo+'/git/'+route,{signal:AbortSignal.timeout(20000),redirect:'error',cache:'no-store',headers:{Authorization:'Bearer '+token}});
       if(!response.ok)throw error;
       return response.json();
     };
