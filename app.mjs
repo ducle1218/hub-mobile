@@ -5,6 +5,7 @@ import { encryptVault, decryptVault, VaultError, toB64 } from './crypto.mjs';
 import { createMusic } from './music.mjs';
 import * as bio from './biometric.mjs';
 import { parseTapLines, buildPayload, enqueue, captureNow, MAX_BATCH } from './location.mjs';
+import {scanReceipt} from './receipt-camera.mjs';
 import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, sendToInbox, upsert, remove, live, uuid } from './sync.mjs';
 
 const $ = s => document.querySelector(s);
@@ -596,7 +597,7 @@ async function deliver(cfg,key) {
 }
 
 async function flushBox(){
-  if(uploading || !S.pass || !S.cfg?.token || !S.P)return;
+  if(uploading || !S.pass || !S.cfg?.token || !S.P || document.querySelector('.receipt-camera'))return;
   const cfg=S.cfg;
   if(!queuedCount)return;
   let delivered=0, failure='';
@@ -748,7 +749,10 @@ const ACTIONS = {
   locOn: () => locSetOn(true), locOff: () => locSetOn(false), locNow: () => locNow(), locImport: () => locImport(),
   ...music.actions,
   scan: () => scanQr(),
-  receipt: () => sendImage('receipt'),
+  receipt: () => {
+    if(uploading || !S.cfg?.token || !S.pass)return toast('Wait for the transfer or unlock the phone.');
+    scanReceipt((file,takenAt)=>uploadImages('receipt',[{file,takenAt,id:uuid()}]),()=>sendImage('receipt'));
+  },
   photo: () => sendImage('photo'),
   unlockBio: () => unlockBio(), bioOn: () => enableBio(), bioOff: () => disableBio(),
   retryPhotos: flushBox,
@@ -775,7 +779,7 @@ document.addEventListener('input',e=>{
   txQuery=e.target.value;txLimit=40;
   $('#txHistory').innerHTML=historyView(finance());
 });
-export const APP_VERSION = '16';
+export const APP_VERSION = '17';
 async function applyUpdate() {
   await persistLoop;
   try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { if(!navigator.onLine)return; }
@@ -792,7 +796,7 @@ async function offerUpdate(version, away) {
   await persistLoop;
   const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement.value;
   const gateFilled = document.querySelector('#gateForm [name=pass]')?.value || document.querySelector('#gateForm [name=code]')?.value;
-  const free = !S.pairing && !sheet.open && !document.querySelector('.scanner') && !typing && !gateFilled && !S.syncing && !S.meta.dirty && !uploading && Date.now() > sendingUntil && !music.playing();
+  const free = !S.pairing && !sheet.open && !document.querySelector('.scanner, .receipt-camera') && !typing && !gateFilled && !S.syncing && !S.meta.dirty && !uploading && Date.now() > sendingUntil && !music.playing();
   let tried = true;
   try { tried = sessionStorage.getItem('hub-update') === version; if (free && !tried && (!S.pass || away)) { sessionStorage.setItem('hub-update', version); return applyUpdate(); } } catch { /* no storage: just offer */ }
   if (document.querySelector('.update')) return;
