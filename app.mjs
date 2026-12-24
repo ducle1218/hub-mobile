@@ -23,6 +23,10 @@ const ICON = {
   sync: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14 4l2-2"/><path d="M20 20v-5h-5"/></svg>'
 };
 
+const LOGO = '<svg class="mark" viewBox="0 0 64 64" width="32" height="32" aria-hidden="true" focusable="false"><defs><linearGradient id="lg" x2="1" y2="1"><stop stop-color="#38bdf8"/><stop offset="1" stop-color="#818cf8"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="#0b1320"/><g fill="none" stroke="url(#lg)" stroke-width="3" stroke-linejoin="round"><path d="m32 18 12 7v14l-12 7-12-7V25zM32 18V9m12 16 9-5m-9 19 9 5M32 46v9m-12-16-9 5m9-19-9-5"/></g><g fill="#38bdf8"><circle cx="32" cy="9" r="3"/><circle cx="32" cy="55" r="3"/><circle cx="53" cy="20" r="3"/><circle cx="53" cy="44" r="3"/><circle cx="11" cy="20" r="3"/><circle cx="11" cy="44" r="3"/><path d="m32 24 7 4v8l-7 4-7-4v-8z"/></g></svg>';
+const CAMERA = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l1.6-2.4h6.8L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.2" r="3.4"/></svg>';
+const sw = (on, act, label) => `<button class="switch" type="button" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${label}" data-act="${act}"><i></i></button>`;
+
 // ───────────── IndexedDB key/value ─────────────
 const dbp = new Promise((resolve, reject) => {
   if (!('indexedDB' in window)) return reject(new Error('IndexedDB is unavailable (private browsing?)'));
@@ -67,11 +71,12 @@ function finance() {
   const rate = income > 0 ? (income - spend) / income : null;
   const names = new Map(accounts.map(x => [x.id, x.name]));
   const recent = [...txs,...activity(txs,S.P.finance.receiptActivity,localTickets)].sort((x, y) => (y.date > x.date ? 1 : y.date < x.date ? -1 : String(y.createdAt).localeCompare(String(x.createdAt))));
+  const pendingList = recent.filter(x => x.estimate), pending = pendingList.filter(x => x.amountCents != null && String(x.date).startsWith(month)).reduce((s, x) => s + Math.abs(x.amountCents), 0);
   const spentBy = new Map();
   for (const x of inMonth) if (x.amountCents < 0) spentBy.set(String(x.category || '').toLowerCase(), (spentBy.get(String(x.category || '').toLowerCase()) || 0) - x.amountCents);
   const budgets = live(b).filter(x => x.month === month).map(x => ({ ...x, spent: spentBy.get(String(x.category).toLowerCase()) || 0 }));
   const categories = [...new Set([...live(S.P.finance.rules).map(r => r.category), ...txs.map(x => x.category)].filter(Boolean))].sort();
-  return { accounts, open, balance, netWorth, debt, spend, income, rate, names, recent, budgets, categories, month, count:txs.length };
+  return { accounts, open, balance, netWorth, debt, spend, income, rate, names, recent, budgets, categories, month, count:txs.length, pending, pendingCount: pendingList.length };
 }
 const pct = r => (r == null ? '—' : `${(r * 100).toFixed(0)}%`);
 
@@ -195,6 +200,7 @@ async function unlockWith(pass, viaBio = false) {
     S.pass = pass; await readBox(S.cfg).catch(()=>toast('Outbox unavailable. Try again from Sync.')); render(); sync(); locOpen();
   } catch (error) {
     S.P = null;
+    if (viaBio) S.showPass = true;
     if (viaBio && error instanceof VaultError) { await kv.del('bio'); S.bio = null; return fail('The saved Face ID passphrase no longer matches the vault. Type the passphrase, then turn Face ID on again.'); }
     fail(error instanceof VaultError ? 'Wrong passphrase.' : error.message);
   }
@@ -202,7 +208,7 @@ async function unlockWith(pass, viaBio = false) {
 async function unlockBio() {
   if (!S.bio) return;
   try { var pass = await bio.unlockWith(S.bio); }
-  catch (error) { if (error?.name === 'NotAllowedError') return; S.error = error.message || 'Face ID failed. Type the passphrase.'; return render(); }
+  catch (error) { if (error?.name === 'NotAllowedError') return; S.error = error.message || 'Face ID failed. Type the passphrase.'; S.showPass = true; return render(); }
   unlockWith(pass, true);
 }
 async function enableBio() {
@@ -216,18 +222,22 @@ const fail = message => { S.error = message; render(); };
 
 // ───────────── rendering ─────────────
 function gate() {
-  const setup = !S.cfg;
-  app.innerHTML = `<div class="gate"><img class="mark" src="icon.svg" alt=""><h1>PERSONAL HUB</h1>
-    <p class="muted">${setup ? 'Pair this phone with your encrypted vault. Your data is decrypted only on this device.' : `Vault for <span class="mono cy">${esc(S.cfg.repo)}</span> is locked.`}</p>
+  const setup = !S.cfg, hasBio = !setup && !!S.bio, pass = setup || !hasBio || !!S.showPass;
+  app.innerHTML = `<div class="gate">${LOGO}<h1>PERSONAL HUB</h1>
+    <p class="muted lead">${setup ? 'Pair this phone with your encrypted vault. Your data is decrypted only on this device.' : 'Your vault is locked.'}</p>
     <form class="form" id="gateForm" autocomplete="off">
-      ${setup ? '<button class="btn primary" type="button" data-act="scan">Scan QR code</button><p class="muted small">Open Personal Hub on your PC → Settings → Phone, then point the camera at the QR code.</p>' : ''}
-      ${setup ? `<details class="paste"><summary>Or paste a setup code</summary><label>Setup code or link<textarea name="code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste the code copied from Personal Hub → Settings → Phone Sync">${esc(S.draft || '')}</textarea></label></details>${S.pairing ? `<p class="up">✓ Setup found for <span class="mono">${esc(S.pairing.repo)}</span></p>` : ''}` : ''}
-      ${!setup && S.bio ? '<button class="btn primary" type="button" data-act="unlockBio">Unlock with Face ID</button>' : ''}
-      <label>Vault passphrase<input name="pass" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" ${S.pairing || (!setup && !S.bio) ? 'autofocus' : ''} required></label>
-      <p class="err" role="alert">${esc(S.error)}</p>
-      <button class="btn ${!setup && S.bio ? '' : 'primary'}" type="submit">${setup ? 'Pair &amp; unlock' : 'Unlock'}</button>
-      ${setup ? '' : '<button class="btn" type="button" data-act="forget">Forget this phone</button>'}
-    </form></div>`;
+      ${setup ? '<button class="btn primary" type="button" data-act="scan">Scan QR code</button><p class="muted small">Open Personal Hub on your PC \u2192 Settings \u2192 Phone, then point the camera at the QR code.</p>' : ''}
+      ${setup ? `<details class="paste"><summary>Or paste a setup code</summary><label>Setup code or link<textarea name="code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste the code copied from Personal Hub \u2192 Settings \u2192 Phone Sync">${esc(S.draft || '')}</textarea></label></details>${S.pairing ? `<p class="up">\u2713 Setup found for <span class="mono">${esc(S.pairing.repo)}</span></p>` : ''}` : ''}
+      ${hasBio && !pass ? '<button class="btn primary" type="button" data-act="unlockBio">Unlock with Face ID</button><button class="linkbtn" type="button" data-act="showPass">Use passphrase instead</button>' : ''}
+      ${hasBio && !pass ? `<p class="err" role="alert">${esc(S.error)}</p>` : ''}
+      <div class="passblock" ${pass ? '' : 'hidden'}>
+        <label>Vault passphrase<input name="pass" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" ${pass && (S.pairing || !hasBio || S.showPass) ? 'autofocus' : ''} ${pass ? 'required' : ''}></label>
+        ${pass ? `<p class="err" role="alert">${esc(S.error)}</p>` : ''}
+        <button class="btn primary" type="submit">${setup ? 'Pair &amp; unlock' : 'Unlock'}</button>
+        ${hasBio ? '<button class="linkbtn" type="button" data-act="hidePass">Use Face ID instead</button>' : ''}
+      </div>
+    </form>
+    ${setup ? '' : '<button class="linkbtn forget" type="button" data-act="forget">Forget this phone</button>'}</div>`;
   const form = $('#gateForm');
   form.addEventListener('submit', e => { e.preventDefault(); (setup ? connect : unlock)(form); });
 }
@@ -310,7 +320,7 @@ function historyView(f){
   const q=txQuery.trim().toLowerCase();
   const rows=q?f.recent.filter(t=>[t.merchant,prettyMerchant(t.merchant),t.category,t.date,f.names.get(t.accountId),
     t.estimate?'':txNumber(t),t.amountCents==null?'':money(Math.abs(t.amountCents))].join(' ').toLowerCase().includes(q)):f.recent;
-  return '<p class="muted mono" role="status">Showing '+Math.min(rows.length,txLimit)+' of '+rows.length+'</p>'+
+  return (rows.length>txLimit||q?'<p class="muted" role="status">'+(q&&rows.length<=txLimit?rows.length+' match'+(rows.length===1?'':'es'):'Showing '+Math.min(rows.length,txLimit)+' of '+rows.length)+'</p>':'')+
     (rows.length?txRows(rows.slice(0,txLimit),f):'<p class="empty">'+(q?'No matching activity.':'No activity yet.')+'</p>')+
     (rows.length>txLimit?'<button class="btn" data-act="moreTx">Show '+Math.min(rows.length-txLimit,40)+' older</button>':'');
 }
@@ -331,11 +341,18 @@ function accountsBlock(f) {
     ${loans.length ? `<section class="block"><h2>Loans <span>${money(f.debt)}</span></h2>${loans.map(l => `<div class="item"><span class="avatar a3">%</span><span class="t">${esc(l.name)}</span><span class="v">${money(Math.round((Number(l.balance) || 0) * 100))}</span><span class="s">${esc(String(l.apr ?? '—'))}% APR</span></div>`).join('')}</section>` : ''}`;
 }
 function monthBars(f) {
+  // One rule everywhere: confirmed bank transactions are the totals; receipts still waiting for the bank are drawn separately (dashed).
   const months = [], now = new Date();
-  for (let i = 5; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); months.push({ key: `${d.getFullYear()}-${pad(d.getMonth() + 1)}`, label: d.toLocaleDateString('en-US', { month: 'short' }), total: 0 }); }
-  for (const t of f.recent) if (t.amountCents < 0) { const m = months.find(x => String(t.date).startsWith(x.key)); if (m) m.total -= t.amountCents; }
-  const max = Math.max(1, ...months.map(m => m.total));
-  return `<svg class="bars" viewBox="0 0 360 150" role="img" aria-label="Spending for the last six months">${months.map((m, i) => { const h = Math.max(3, (m.total / max) * 100), x = i * 60 + 12; return `<rect x="${x}" y="${122 - h}" width="36" height="${h}" rx="6" class="${i === 5 ? 'now' : ''}"/><text x="${x + 18}" y="142">${m.label}</text><text class="amt" x="${x + 18}" y="${115 - h}">$${Math.round(m.total / 100).toLocaleString('en-US')}</text>`; }).join('')}</svg>`;
+  for (let i = 5; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); months.push({ key: `${d.getFullYear()}-${pad(d.getMonth() + 1)}`, label: d.toLocaleDateString('en-US', { month: 'short' }), total: 0, pending: 0 }); }
+  for (const t of f.recent) {
+    const m = months.find(x => String(t.date).startsWith(x.key)); if (!m) continue;
+    if (t.estimate) { if (t.amountCents != null) m.pending += Math.abs(t.amountCents); }
+    else if (t.amountCents < 0) m.total -= t.amountCents;
+  }
+  const max = Math.max(1, ...months.map(m => m.total + m.pending)), anyPending = months.some(m => m.pending > 0);
+  const label = m => `${m.label} ${money(m.total)}${m.pending ? ` plus ${money(m.pending)} pending` : ''}`;
+  return `<svg class="bars" viewBox="0 0 360 150" role="img" aria-label="Spending for the last six months. ${months.map(label).join('. ')}">${months.map((m, i) => { const h = Math.max(3, (m.total / max) * 100), ph = (m.pending / max) * 100, x = i * 60 + 12;
+    return `<rect x="${x}" y="${122 - h}" width="36" height="${h}" rx="6" class="${i === 5 ? 'now' : ''}"/>${ph > 0 ? `<rect class="pend" x="${x + .75}" y="${122 - h - ph}" width="34.5" height="${Math.max(2, ph)}" rx="4"/>` : ''}<text x="${x + 18}" y="142">${m.label}</text><text class="amt" x="${x + 18}" y="${115 - h - ph}">$${Math.round(m.total / 100).toLocaleString('en-US')}</text>`; }).join('')}</svg>${anyPending ? '<p class="legend">Dashed bar: receipts still waiting for your bank</p>' : ''}`;
 }
 
 function appCounts() { const c = Object.fromEntries(STATUSES.map(s => [s, 0])); for (const a of live(S.P.career.applications)) c[a.status] = (c[a.status] || 0) + 1; return c; }
@@ -347,16 +364,14 @@ function tabOverview() {
     <section class="block"><h2>Career <span>${total} total</span></h2><div class="pills wrap">${['applied', 'oa', 'interview', 'offer', 'rejected'].map(s => `<span class="pill" aria-pressed="false">${LABEL[s]}<b>${c[s]}</b></span>`).join('')}</div></section>`;
 }
 function tabFinance() {
-  const f = finance();
-  return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` · ${pct(f.rate)} saved`}</p>${monthBars(f)}</section>
+  const f = finance(), items = f.recent.length;
+  return `<section class="hero"><p class="label">Spent this month</p><p class="big">${money(f.spend)}</p><p class="delta muted">${money(f.income)} in${f.rate == null ? '' : ` \u00b7 ${pct(f.rate)} saved`}</p>${f.pending ? `<p class="delta pend-note">+ ${money(f.pending)} pending, not yet in your bank</p>` : ''}${monthBars(f)}</section>
     ${f.budgets.length ? `<section class="block"><h2>Budgets</h2>${f.budgets.map(b => { const r = b.limitCents ? b.spent / b.limitCents : 0; return `<div class="bar"><div class="l"><span>${esc(b.category)}</span><span class="${r > 1 ? 'down' : ''}">${money(b.spent)} / ${money(b.limitCents)}</span></div><progress class="${r > 1 ? 'over' : r > .85 ? 'near' : ''}" max="100" value="${Math.min(100, Math.round(r * 100))}"></progress></div>`; }).join('')}</section>` : ''}
-    <div class="btns"><button class="btn" type="button" data-act="receipt">Scan receipt</button><button class="btn" data-act="retryPhotos" ${uploading || !queuedCount ? "hidden" : ""}>Retry queued uploads</button></div>
-    <p class="muted" role="status" id="photoStatus">${esc(photoStatus)}</p>
-    <section class="block"><h2>Activity <span>${f.count} transactions</span></h2>
-      <p class="muted">${!S.cfg.token?'Pair again to resume sync':S.syncing?'Checking vault…':!navigator.onLine?'Offline · saved activity':S.meta.lastOk===false?'Refresh failed · tap Sync to retry':S.meta.dirty?'Changes waiting to sync':S.meta.lastSyncAt?'Vault checked '+esc(ago(S.meta.lastSyncAt)):'Waiting for first sync'}</p>
-      <input id="txSearch" type="search" aria-label="Search all activity" placeholder="Merchant, amount, date or #ID" value="${esc(txQuery)}" autocomplete="off" autocapitalize="off">
-      <div id="txHistory">${historyView(f)}</div></section>
-    <button class="fab" data-act="addTx" aria-label="Add transaction">+</button>`;
+    <section class="block"><h2>Activity <span>${items} item${items === 1 ? '' : 's'}${f.pendingCount ? ` \u00b7 ${f.pendingCount} pending` : ''}</span></h2>
+      <div class="searchrow"><input id="txSearch" type="search" aria-label="Search all activity" placeholder="Search activity" value="${esc(txQuery)}" autocomplete="off" autocapitalize="off"><button class="iconbtn" type="button" data-act="receipt" aria-label="Scan receipt">${CAMERA}</button><button class="iconbtn add" type="button" data-act="addTx" aria-label="Add transaction">+</button></div>
+      <button class="btn" data-act="retryPhotos" ${uploading || !queuedCount ? "hidden" : ""}>Retry queued uploads</button>
+      <p class="muted" role="status" id="photoStatus">${esc(photoStatus)}</p>
+      <div id="txHistory">${historyView(f)}</div></section>`;
 }
 function careerList() {
   const q = S.q.trim().toLowerCase();
@@ -367,30 +382,27 @@ function careerList() {
 function tabCareer() {
   const c = appCounts(), all = Object.values(c).reduce((a, b) => a + b, 0);
   return `<div class="pills" role="group" aria-label="Filter by status"><button class="pill" data-act="filter" data-status="all" aria-pressed="${S.filter === 'all'}">All<b>${all}</b></button>${STATUSES.map(s => `<button class="pill" data-act="filter" data-status="${s}" aria-pressed="${S.filter === s}">${LABEL[s]}<b>${c[s]}</b></button>`).join('')}</div>
-    <input id="careerSearch" type="search" placeholder="Search company, title, notes" value="${esc(S.q)}" autocomplete="off" autocapitalize="off">
-    <section class="card" id="careerList">${careerList()}</section>
-    <button class="fab" data-act="addApp">+ Add Application</button>`;
+    <div class="searchrow two"><input id="careerSearch" type="search" aria-label="Search applications" placeholder="Search company, title, notes" value="${esc(S.q)}" autocomplete="off" autocapitalize="off"><button class="iconbtn add" type="button" data-act="addApp" aria-label="Add application">+</button></div>
+    <section class="card" id="careerList">${careerList()}</section>`;
 }
 function tabSync() {
-  const m = S.meta;
-  return `<section class="card"><h2>Photos</h2><div class="pad form"><p class="muted">Choose any number of photos and videos (videos up to ${MAX_VIDEO_MB} MB each). Keep the app open until uploads finish.</p>
-      <div class="btns"><button class="btn primary" type="button" data-act="photo" ${uploading ? 'disabled' : ''}>Send photos &amp; videos to PC</button>
-      <button class="btn" data-act="retryPhotos" ${uploading || !queuedCount ? 'hidden' : ''}>Retry queued uploads</button></div>
-      <p class="muted" role="status" id="photoStatus">${esc(photoStatus)}</p></div></section>
-      <section class="card"><h2>Location for my PC</h2><div class="pad form"><p class="muted">Sends your location to your PC, encrypted, when you open this app or tap to pay. It never goes anywhere else. It is not live tracking, and a powered-off phone cannot report. For a lost phone use Apple Find My.</p>
-      <button class="btn ${S.locOn ? 'danger' : 'primary'}" data-act="${S.locOn ? 'locOff' : 'locOn'}">${S.locOn ? 'Turn off and delete queued locations' : 'Turn on location sharing'}</button>
-      <div class="btns" ${S.locOn ? '' : 'hidden'}><button class="btn" data-act="locNow">Share my location now</button><button class="btn" data-act="locImport">Import Apple Pay taps</button></div>
-      <p class="muted" role="status">${esc(S.locStatus || '')}</p></div></section>
-      ${S.bioOk ? `<section class="card"><h2>Face ID</h2><div class="pad form"><p class="muted">${S.bio ? 'Unlock this app with Face ID instead of typing the passphrase. The passphrase still works.' : 'Unlock faster without typing the passphrase. It stays the fallback.'}</p>
-      <button class="btn ${S.bio ? 'danger' : 'primary'}" data-act="${S.bio ? 'bioOff' : 'bioOn'}">${S.bio ? 'Turn off Face ID unlock' : 'Turn on Face ID unlock'}</button></div></section>` : ''}
-      <section class="card"><h2>Sync <span class="mono">${esc(S.cfg.repo)}</span></h2><div class="pad form">
-      <p class="mono">${S.syncing ? 'Syncing…' : m.lastSyncAt ? `Last synced ${esc(new Date(m.lastSyncAt).toLocaleString())}` : 'Not synced yet'}</p>
-      <p class="${m.dirty || m.lastOk===false ? 'warn' : 'muted'}">${live(S.P.finance.transactions).length} transactions on phone · ${m.lastOk===false ? 'Last sync failed. See the log below.' : m.dirty ? 'Edits waiting to sync.' : 'No pending phone edits.'}${navigator.onLine ? '' : ' You are offline.'}</p>
-      <div class="btns"><button class="btn primary" data-act="sync" data-manual="1" ${S.syncing ? 'disabled' : ''}>Sync now</button>
-      <div class="btns two"><button class="btn" data-act="lock">Lock vault</button><button class="btn danger" data-act="clearToken">Clear token</button></div></div>
-      <p class="muted">App version ${APP_VERSION} · Device <span class="mono">${esc(S.cfg.deviceId)}</span>${S.cfg.token ? '' : ' · <span class="warn">no token saved</span>'}</p></div></section>
-    <section class="card"><h2>Status &amp; conflict log</h2><ul class="log">${m.log.map(e => `<li class="${e.ok ? '' : 'bad'}"><time>${esc(new Date(e.at).toLocaleString())}</time>${esc(e.message)}</li>`).join('') || '<li>No syncs yet.</li>'}</ul></section>
-    <section class="card"><h2>Danger zone</h2><div class="pad form"><p class="muted">Changed the vault passphrase on your PC? Forget this phone and pair again.</p><button class="btn danger" data-act="forget">Forget this phone</button></div></section>`;
+  const m = S.meta, count = live(S.P.finance.transactions).length, bad = m.lastOk === false || m.dirty;
+  const state = S.syncing ? 'Syncing\u2026' : m.lastOk === false ? 'Last sync failed. See the log below.' : m.dirty ? 'Edits waiting to sync.' : m.lastSyncAt ? `Last synced ${ago(m.lastSyncAt)}` : 'Not synced yet';
+  const log = S.logAll ? m.log : m.log.slice(0, 3);
+  return `<section class="card setgroup">
+      <div class="setrow"><div class="txt"><b>Sync</b><small class="${bad ? 'warn' : ''}">${esc(state)} \u00b7 ${count} transactions on phone${navigator.onLine ? '' : ' \u00b7 offline'}</small></div><button class="btn primary sm" data-act="sync" data-manual="1" ${S.syncing ? 'disabled' : ''}>Sync now</button></div>
+      <div class="setrow"><div class="txt"><b>Photos &amp; videos</b><small>Send to your PC. Videos up to ${MAX_VIDEO_MB} MB. Keep the app open until done.</small></div><button class="btn sm" type="button" data-act="photo" ${uploading ? 'disabled' : ''}>Send</button></div>
+      <div class="setextra"><button class="btn" data-act="retryPhotos" ${uploading || !queuedCount ? 'hidden' : ''}>Retry queued uploads</button><p class="muted small" role="status" id="photoStatus">${esc(photoStatus)}</p></div>
+      <div class="setrow"><div class="txt"><b>Location for my PC</b><small>Encrypted, sent when you open the app or tap to pay. Not live tracking. Turning it off deletes queued locations.</small></div>${sw(S.locOn, S.locOn ? 'locOff' : 'locOn', 'Share location with my PC')}</div>
+      <div class="setextra">${S.locOn ? '<div class="btns two"><button class="btn" data-act="locNow">Share now</button><button class="btn" data-act="locImport">Import Apple Pay taps</button></div>' : ''}<p class="muted small" role="status">${esc(S.locStatus || '')}</p></div>
+      ${S.bioOk ? `<div class="setrow"><div class="txt"><b>Face ID</b><small>${S.bio ? 'Unlock with Face ID. The passphrase still works.' : 'Unlock without typing the passphrase.'}</small></div>${sw(!!S.bio, S.bio ? 'bioOff' : 'bioOn', 'Unlock with Face ID')}</div>` : ''}
+    </section>
+    <section class="card"><h2>Recent activity</h2><ul class="log">${log.map(e => `<li class="${e.ok ? '' : 'bad'}"><time>${esc(new Date(e.at).toLocaleString())}</time>${esc(e.message)}</li>`).join('') || '<li>No syncs yet.</li>'}</ul>${m.log.length > 3 ? `<button class="linkbtn wide" type="button" data-act="logAll">${S.logAll ? 'Show fewer' : `Show all (${m.log.length})`}</button>` : ''}</section>
+    <section class="card"><button class="disclose" type="button" data-act="adv" aria-expanded="${S.adv ? 'true' : 'false'}">Advanced<span aria-hidden="true">${S.adv ? '\u25b4' : '\u25be'}</span></button>${S.adv ? `<div class="pad form">
+      <div class="btns two"><button class="btn" data-act="lock">Lock vault</button><button class="btn danger" data-act="clearToken">Clear token</button></div>
+      <button class="btn danger" data-act="forget">Forget this phone</button>
+      <p class="muted small">Changed the vault passphrase on your PC? Forget this phone and pair again.</p>
+      <p class="muted small">App version ${APP_VERSION} \u00b7 Vault <span class="mono">${esc(S.cfg.repo)}</span> \u00b7 Device <span class="mono">${esc(S.cfg.deviceId)}</span>${S.cfg.token ? '' : ' \u00b7 <span class="warn">no token saved</span>'}</p></div>` : ''}</section>`;
 }
 const music = createMusic({ getCfg: () => S.cfg, esc, toast, rerender: () => { if (S.P && S.pass && S.tab === 'music' && !sheet.open) render(); } });
 const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, music: () => music.view(), sync: tabSync };
@@ -398,7 +410,7 @@ const TABS = { overview: tabOverview, finance: tabFinance, career: tabCareer, mu
 function render() {
   if (!S.P || !S.pass) { document.body.classList.remove('on-music'); return gate(); }
   const active = document.activeElement?.id, caret = document.activeElement?.selectionStart;
-  app.innerHTML = `<div class="shell"><header class="top"><img class="mark" src="icon.svg" alt=""><h1>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[S.tab]}</h1><span class="sp"></span>${pill()}</header>
+  app.innerHTML = `<div class="shell"><header class="top">${LOGO}<h1>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[S.tab]}</h1><span class="sp"></span>${pill()}</header>
     <main>${TABS[S.tab]()}</main>
     <nav class="tabbar" aria-label="Sections">${Object.keys(TABS).map(t => `<button data-act="tab" data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ''}>${ICON[t]}<span>${{ overview: 'Home', finance: 'Spending', career: 'Career', music: 'Music', sync: 'Sync' }[t]}</span></button>`).join('')}</nav></div>`;
   wireChart();
@@ -801,6 +813,8 @@ const ACTIONS = {
   locOn: () => locSetOn(true), locOff: () => locSetOn(false), locNow: () => locNow(), locImport: () => locImport(),
   ...music.actions,
   scan: () => scanQr(),
+  showPass: () => { S.showPass = true; S.error = ''; render(); }, hidePass: () => { S.showPass = false; S.error = ''; render(); },
+  logAll: () => { S.logAll = !S.logAll; render(); }, adv: () => { S.adv = !S.adv; render(); },
   receipt: () => {
     if(uploading || !S.cfg?.token || !S.pass)return toast('Wait for the transfer or unlock the phone.');
     scanReceipt((file,takenAt)=>uploadImages('receipt',[{file,takenAt,id:uuid()}]),()=>sendImage('receipt'));
@@ -831,7 +845,7 @@ document.addEventListener('input',e=>{
   txQuery=e.target.value;txLimit=40;
   $('#txHistory').innerHTML=historyView(finance());
 });
-export const APP_VERSION = '19';
+export const APP_VERSION = '20';
 async function applyUpdate() {
   await persistLoop;
   try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { if(!navigator.onLine)return; }
