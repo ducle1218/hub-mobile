@@ -4,7 +4,7 @@ import {activity,scanTicket} from './ticket.mjs';
 import { encryptVault, decryptVault, VaultError, toB64 } from './crypto.mjs';
 import { createMusic } from './music.mjs';
 import * as bio from './biometric.mjs';
-import { parseTapLines, buildPayload, enqueue, captureNow, MAX_BATCH } from './location.mjs';
+import { parseTapLines, buildPayload, enqueue, captureNow, MAX_BATCH, createLocationQueue, tapStatusText } from './location.mjs';
 import {scanReceipt} from './receipt-camera.mjs';
 import { SECTIONS, emptyPayload, mergePayloads, createGitHubClient, syncVault, sendToInbox, upsert, remove, live, uuid } from './sync.mjs';
 
@@ -750,26 +750,24 @@ function sendImage(kind) {
 // ───────────── location for the PC ─────────────
 // Points are encrypted with the vault passphrase and sent through the same private inbox as photos. They queue on
 // this phone only while waiting to send. Turning sharing off deletes the queue.
-let locBusy = false, lastOpenFix = 0;
+let lastOpenFix = 0;
+const locQueue = createLocationQueue({
+  kv,
+  canSend: () => S.locOn && S.pass && S.cfg?.token && navigator.onLine,
+  send: async payload => { const cfg = S.cfg; await sendToInbox({ repo: cfg.repo, token: cfg.token, kind: 'loc', envelope: await encryptVault(payload, S.pass, { deviceId: cfg.deviceId }), id: uuid() }); },
+  log: (ok, message) => { logLine(ok, message); persist(); }
+});
 async function locFlush() {
-  if (locBusy || !S.locOn || !S.pass || !S.cfg?.token || !navigator.onLine) return;
-  locBusy = true;
-  const cfg = S.cfg;
-  try {
-    let queue = (await kv.get('locq')) || [];
-    while (queue.length && S.locOn && S.pass && S.cfg === cfg) {
-      const batch = queue.slice(0, MAX_BATCH);
-      const envelope = await encryptVault(buildPayload(batch), S.pass, { deviceId: cfg.deviceId });
-      await sendToInbox({ repo: cfg.repo, token: cfg.token, kind: 'loc', envelope, id: uuid() });
-      queue = ((await kv.get('locq')) || []).filter(p => !batch.some(b => b.t === p.t && b.src === p.src));
-      await kv.set('locq', queue);
-      logLine(true, `Sent ${batch.length} location point${batch.length === 1 ? '' : 's'} to PC`); persist();
-    }
-    S.locStatus = 'Location sent to your PC.';
-  } catch (error) { S.locStatus = error.code === 'network' || !navigator.onLine ? 'Offline. Locations will send later.' : error.message || 'Could not send location'; if (S.locStatus !== 'Offline. Locations will send later.') { logLine(false, `Could not send location: ${S.locStatus}`); persist(); } }
-  finally { locBusy = false; if (S.tab === 'sync') render(); }
+  if (!S.locOn || !S.pass || !S.cfg?.token || !navigator.onLine) return { taps: 0, other: 0, error: null };
+  const r = await locQueue.flush();
+  if (r.error) {
+    S.locStatus = r.error.code === 'network' || !navigator.onLine ? 'Offline. Locations will send later.' : r.error.message || 'Could not send location';
+    if (S.locStatus !== 'Offline. Locations will send later.') { logLine(false, `Could not send location: ${S.locStatus}`); persist(); }
+  } else S.locStatus = 'Location sent to your PC.';
+  if (S.tab === 'sync') render();
+  return r;
 }
-async function locAdd(points) { await kv.set('locq', enqueue((await kv.get('locq')) || [], points)); return locFlush(); }
+async function locAdd(points) { await locQueue.add(points); return locFlush(); }
 async function locOpen() {
   if (!S.locOn || !S.pass || Date.now() - lastOpenFix < 10 * 60_000) return locFlush();
   lastOpenFix = Date.now();
@@ -777,12 +775,12 @@ async function locOpen() {
 }
 async function locSetOn(on) {
   S.locOn = on; await kv.set('locOn', on);
-  if (!on) { await kv.del('locq'); S.locStatus = 'Location sharing is off. Delete saved locations on your PC in Settings.'; }
+  if (!on) { await locQueue.clear(); S.locStatus = 'Location sharing is off. Delete saved locations on your PC in Settings.'; }
   else { S.locStatus = ''; lastOpenFix = 0; }
   render(); if (on) locOpen();
 }
 async function locNow() {
-  S.locStatus = 'Getting your location…'; render();
+  S.locStatus = 'Getting your location\u2026'; render();
   try { await locAdd([await captureNow('manual')]); toast('Location sent'); }
   catch (error) { S.locStatus = error.message; render(); }
 }
@@ -792,12 +790,9 @@ function locImport() {
   input.addEventListener('change', async () => {
     const file = input.files?.[0]; if (!file) return;
     if (file.size > 1048576) { S.locStatus = 'That file is too big to be a tap log.'; return render(); }
-    const last = (await kv.get('locTapT')) || 0;
-    const points = parseTapLines(await file.text()).filter(p => p.t > last);
-    if (!points.length) { S.locStatus = 'No new Apple Pay taps in that file.'; return render(); }
-    await kv.set('locTapT', Math.max(...points.map(p => p.t)));
-    S.locStatus = `Importing ${points.length} tap${points.length === 1 ? '' : 's'}…`; render();
-    await locAdd(points);
+    const result = await locQueue.importTaps(await file.text());
+    if (result.error && result.error.code !== 'network') logLine(false, `Could not send taps: ${result.error.message || 'unknown error'}`);
+    S.locStatus = tapStatusText(result); persist(); render();
   });
   input.click();
 }
@@ -836,7 +831,7 @@ document.addEventListener('input',e=>{
   txQuery=e.target.value;txLimit=40;
   $('#txHistory').innerHTML=historyView(finance());
 });
-export const APP_VERSION = '18';
+export const APP_VERSION = '19';
 async function applyUpdate() {
   await persistLoop;
   try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch { if(!navigator.onLine)return; }
